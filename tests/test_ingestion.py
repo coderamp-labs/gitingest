@@ -233,3 +233,23 @@ def test_include_ignore_patterns(
     # check non-presence of non-included directories in structure
     for expected_not_structure_item in pattern_scenario["expected_not_structure"]:
         assert expected_not_structure_item not in structure
+
+
+def test_single_file_respects_max_file_size(tmp_path: Path, sample_query: IngestionQuery) -> None:
+    """Single-file ingestion must honor ``max_file_size`` like directory traversal.
+
+    Given a local file larger than ``max_file_size``:
+    When ``ingest_query`` is invoked on that file,
+    Then its contents are omitted (same as when the parent directory is ingested).
+    """
+    large = tmp_path / "large.py"
+    large.write_text('print("SIZE_LIMIT_DEMO")\n' * 100, encoding="utf-8")
+    assert large.stat().st_size > 8
+
+    sample_query.local_path = large
+    sample_query.subpath = "/"
+    sample_query.type = None
+    sample_query.max_file_size = 8
+
+    _, _, content = ingest_query(sample_query)
+    assert "SIZE_LIMIT_DEMO" not in content

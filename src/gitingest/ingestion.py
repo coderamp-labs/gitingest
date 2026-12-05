@@ -68,12 +68,32 @@ def ingest_query(query: IngestionQuery) -> tuple[str, str, str]:
             msg = f"Path {path} is not a file"
             raise ValueError(msg)
 
+        file_size = path.stat().st_size
+        if file_size > query.max_file_size:
+            # Match directory traversal: omit content that exceeds the configured limit.
+            logger.debug(
+                "Skipping file: would exceed max file size limit",
+                extra={
+                    "file_path": str(path),
+                    "file_size": file_size,
+                    "max_file_size": query.max_file_size,
+                },
+            )
+            parent = path.parent
+            empty_root = FileSystemNode(
+                name=parent.name or path.name,
+                type=FileSystemNodeType.DIRECTORY,
+                path_str=".",
+                path=parent,
+            )
+            return format_node(empty_root, query=query)
+
         relative_path = path.relative_to(query.local_path)
 
         file_node = FileSystemNode(
             name=path.name,
             type=FileSystemNodeType.FILE,
-            size=path.stat().st_size,
+            size=file_size,
             file_count=1,
             path_str=str(relative_path),
             path=path,

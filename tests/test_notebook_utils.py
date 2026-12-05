@@ -268,3 +268,37 @@ def test_process_notebook_with_output(write_notebook: WriteNotebookFunc) -> None
 
     assert with_output == expected_combined, "Should include source code and comment-ified output."
     assert without_output == expected_source, "Should include only the source code without output."
+
+
+def test_process_notebook_image_only_display_data(write_notebook: WriteNotebookFunc) -> None:
+    """Image-only display_data must not discard notebook source cells.
+
+    Given a code cell with display_data that has image/png but no text/plain, and a later code cell:
+    When ``process_notebook`` is called,
+    Then both cell sources remain in the output.
+    """
+    notebook_content = {
+        "cells": [
+            {
+                "cell_type": "code",
+                "source": ['print("BEFORE_IMAGE")'],
+                "outputs": [
+                    {
+                        "output_type": "display_data",
+                        "data": {
+                            "image/png": (
+                                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1io="
+                            ),
+                        },
+                    },
+                ],
+            },
+            {"cell_type": "code", "source": ['print("AFTER_IMAGE")']},
+        ],
+    }
+    nb_path = write_notebook("image_only_output.ipynb", notebook_content)
+    result = process_notebook(nb_path)
+
+    assert "BEFORE_IMAGE" in result
+    assert "AFTER_IMAGE" in result
+    assert "Error processing notebook" not in result

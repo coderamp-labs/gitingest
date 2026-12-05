@@ -150,7 +150,15 @@ def _extract_output(output: dict[str, Any]) -> list[str]:
         return output["text"]
 
     if output_type in ("execute_result", "display_data"):
-        return output["data"]["text/plain"]
+        # MIME bundles are not required to include text/plain (e.g. image/png-only display_data).
+        # Skip non-textual representations instead of failing the whole notebook.
+        data = output.get("data") or {}
+        plain = data.get("text/plain")
+        if plain is None:
+            return []
+        if isinstance(plain, str):
+            return plain.splitlines() or [plain]
+        return list(plain)
 
     if output_type == "error":
         return [f"Error: {output['ename']}: {output['evalue']}"]
