@@ -66,7 +66,7 @@ def sample_query() -> IngestionQuery:
         id=uuid.uuid4(),
         branch="main",
         max_file_size=1_000_000,
-        ignore_patterns={"*.pyc", "__pycache__", ".git"},
+        ignore_patterns=["*.pyc", "__pycache__", ".git"],
     )
 
 

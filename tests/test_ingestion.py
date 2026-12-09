@@ -213,7 +213,7 @@ def test_include_ignore_patterns(
     sample_query.subpath = "/"
     sample_query.type = None
     sample_query.include_patterns = pattern_scenario["include_patterns"]
-    sample_query.ignore_patterns = pattern_scenario["ignore_patterns"]
+    sample_query.ignore_patterns = sorted(pattern_scenario["ignore_patterns"])
 
     summary, structure, content = ingest_query(sample_query)
 

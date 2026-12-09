@@ -14,7 +14,7 @@ def test_process_patterns_empty_patterns() -> None:
     exclude_patterns, include_patterns = process_patterns(exclude_patterns="", include_patterns="")
 
     assert include_patterns is None
-    assert exclude_patterns == DEFAULT_IGNORE_PATTERNS
+    assert exclude_patterns == sorted(DEFAULT_IGNORE_PATTERNS)
 
 
 def test_parse_patterns_valid() -> None:
@@ -22,12 +22,12 @@ def test_parse_patterns_valid() -> None:
 
     Given patterns like "*.py, *.md, docs/*":
     When ``_parse_patterns`` is called,
-    Then it should return a set of parsed strings.
+    Then it should return parsed strings in input order.
     """
     patterns = "*.py, *.md, docs/*"
     parsed_patterns = _parse_patterns(patterns)
 
-    assert parsed_patterns == {"*.py", "*.md", "docs/*"}
+    assert parsed_patterns == ["*.py", "*.md", "docs/*"]
 
 
 def test_process_patterns_include_and_ignore_overlap() -> None:

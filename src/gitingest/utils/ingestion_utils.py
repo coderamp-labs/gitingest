@@ -22,7 +22,7 @@ def _should_include(path: Path, base_path: Path, include_patterns: set[str]) -> 
         The base directory from which the relative path is calculated.
 
     include_patterns : set[str]
-        A set of patterns to check against the relative path.
+        Ordered patterns to check against the relative path.
 
     Returns
     -------
@@ -40,7 +40,7 @@ def _should_include(path: Path, base_path: Path, include_patterns: set[str]) -> 
     return spec.match_file(str(rel_path))
 
 
-def _should_exclude(path: Path, base_path: Path, ignore_patterns: set[str]) -> bool:
+def _should_exclude(path: Path, base_path: Path, ignore_patterns: list[str]) -> bool:
     """Return ``True`` if ``path`` matches any of ``ignore_patterns``.
 
     Parameters
@@ -49,8 +49,8 @@ def _should_exclude(path: Path, base_path: Path, ignore_patterns: set[str]) -> b
         The absolute path of the file or directory to check.
     base_path : Path
         The base directory from which the relative path is calculated.
-    ignore_patterns : set[str]
-        A set of patterns to check against the relative path.
+    ignore_patterns : list[str]
+        Ordered patterns to check against the relative path.
 
     Returns
     -------
