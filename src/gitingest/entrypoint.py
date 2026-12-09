@@ -106,26 +106,11 @@ async def ingest_async(
         query = parse_local_dir_path(source)
 
     query.max_file_size = max_file_size
-    query.ignore_patterns, query.include_patterns = process_patterns(
-        exclude_patterns=exclude_patterns,
-        include_patterns=include_patterns,
-    )
 
     if query.url:
         _override_branch_and_tag(query, branch=branch, tag=tag)
 
     query.include_submodules = include_submodules
-
-    logger.debug(
-        "Configuration completed",
-        extra={
-            "max_file_size": query.max_file_size,
-            "include_submodules": query.include_submodules,
-            "include_gitignored": include_gitignored,
-            "has_include_patterns": bool(query.include_patterns),
-            "has_exclude_patterns": bool(query.ignore_patterns),
-        },
-    )
 
     async with _clone_repo_if_remote(query, token=token):
         if query.url:
@@ -133,9 +118,26 @@ async def ingest_async(
         else:
             logger.info("Starting local directory processing")
 
+        repository_ignore_patterns = []
         if not include_gitignored:
-            logger.debug("Applying gitignore patterns")
-            _apply_gitignores(query)
+            for filename in (".gitignore", ".gitingestignore"):
+                repository_ignore_patterns.extend(load_ignore_patterns(query.local_path, filename=filename))
+        query.ignore_patterns, query.include_patterns = process_patterns(
+            exclude_patterns=exclude_patterns,
+            include_patterns=include_patterns,
+            repository_ignore_patterns=repository_ignore_patterns,
+        )
+
+        logger.debug(
+            "Configuration completed",
+            extra={
+                "max_file_size": query.max_file_size,
+                "include_submodules": query.include_submodules,
+                "include_gitignored": include_gitignored,
+                "has_include_patterns": bool(query.include_patterns),
+                "has_exclude_patterns": bool(query.ignore_patterns),
+            },
+        )
 
         logger.info("Processing files and generating output")
         summary, tree, content = ingest_query(query)
@@ -257,19 +259,6 @@ def _override_branch_and_tag(query: IngestionQuery, branch: str | None, tag: str
     # Tag wins over branch if both supplied
     if query.tag:
         query.branch = None
-
-
-def _apply_gitignores(query: IngestionQuery) -> None:
-    """Update ``query.ignore_patterns`` in-place.
-
-    Parameters
-    ----------
-    query : IngestionQuery
-        The query to update.
-
-    """
-    for fname in (".gitignore", ".gitingestignore"):
-        query.ignore_patterns.update(load_ignore_patterns(query.local_path, filename=fname))
 
 
 @asynccontextmanager

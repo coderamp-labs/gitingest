@@ -67,3 +67,29 @@ async def test_ingest_with_gitignore(repo_path: Path) -> None:
     # Now both files should be present.
     assert "This file should be excluded." in content_without_ignore
     assert "This file should be included." in content_without_ignore
+
+
+@pytest.mark.asyncio
+async def test_ingest_preserves_ignore_rule_order(tmp_path: Path) -> None:
+    """The last matching ignore-file rule decides whether a file is included."""
+    for name, patterns in (
+        ("included", "test.db\n!test.db\n"),
+        ("excluded", "test.db\n!test.db\ntest.db\n"),
+    ):
+        repo = tmp_path / name
+        repo.mkdir()
+        (repo / "test.db").write_text("database fixture", encoding="utf-8")
+        (repo / ".gitignore").write_text("test.db\n", encoding="utf-8")
+        (repo / ".gitingestignore").write_text(patterns, encoding="utf-8")
+
+    _, _, included = await ingest_async(source=str(tmp_path / "included"))
+    _, _, excluded = await ingest_async(source=str(tmp_path / "excluded"))
+
+    assert "database fixture" in included
+    assert "database fixture" not in excluded
+
+    _, _, explicitly_excluded = await ingest_async(
+        source=str(tmp_path / "included"),
+        exclude_patterns="test.db",
+    )
+    assert "database fixture" not in explicitly_excluded

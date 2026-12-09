@@ -42,8 +42,8 @@ class IngestionQuery(BaseModel):  # pylint: disable=too-many-instance-attributes
         The tag of the repository.
     max_file_size : int
         The maximum file size to ingest in bytes (default: 10 MB).
-    ignore_patterns : set[str]
-        The patterns to ignore (default: ``set()``).
+    ignore_patterns : list[str]
+        Ordered patterns to ignore.
     include_patterns : set[str] | None
         The patterns to include.
     include_submodules : bool
@@ -66,7 +66,7 @@ class IngestionQuery(BaseModel):  # pylint: disable=too-many-instance-attributes
     commit: str | None = None
     tag: str | None = None
     max_file_size: int = Field(default=MAX_FILE_SIZE)
-    ignore_patterns: set[str] = Field(default_factory=set)  # TODO: ssame type for ignore_* and include_* patterns
+    ignore_patterns: list[str] = Field(default_factory=list)
     include_patterns: set[str] | None = None
     include_submodules: bool = Field(default=False)
     s3_url: str | None = None

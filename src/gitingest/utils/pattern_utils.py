@@ -13,7 +13,9 @@ _PATTERN_SPLIT_RE = re.compile(r"[,\s]+")
 def process_patterns(
     exclude_patterns: str | set[str] | None = None,
     include_patterns: str | set[str] | None = None,
-) -> tuple[set[str], set[str] | None]:
+    *,
+    repository_ignore_patterns: Iterable[str] = (),
+) -> tuple[list[str], set[str] | None]:
     """Process include and exclude patterns.
 
     Parameters
@@ -22,30 +24,24 @@ def process_patterns(
         Exclude patterns to process.
     include_patterns : str | set[str] | None
         Include patterns to process.
+    repository_ignore_patterns : Iterable[str]
+        Ordered repository rules between defaults and explicit exclusions.
 
     Returns
     -------
-    tuple[set[str], set[str] | None]
+    tuple[list[str], set[str] | None]
         A tuple containing the processed ignore patterns and include patterns.
 
     """
-    # Combine default ignore patterns + custom patterns
-    ignore_patterns_set = DEFAULT_IGNORE_PATTERNS.copy()
-    if exclude_patterns:
-        ignore_patterns_set.update(_parse_patterns(exclude_patterns))
+    includes = set(_parse_patterns(include_patterns)) if include_patterns else set()
+    defaults = sorted(DEFAULT_IGNORE_PATTERNS - includes)
+    explicit_excludes = _parse_patterns(exclude_patterns) if exclude_patterns else []
+    explicit_excludes = [pattern for pattern in explicit_excludes if pattern not in includes]
 
-    # Process include patterns and override ignore patterns accordingly
-    if include_patterns:
-        parsed_include = _parse_patterns(include_patterns)
-        # Override ignore patterns with include patterns
-        ignore_patterns_set = set(ignore_patterns_set) - set(parsed_include)
-    else:
-        parsed_include = None
-
-    return ignore_patterns_set, parsed_include
+    return [*defaults, *repository_ignore_patterns, *explicit_excludes], includes if include_patterns else None
 
 
-def _parse_patterns(patterns: str | Iterable[str]) -> set[str]:
+def _parse_patterns(patterns: str | Iterable[str]) -> list[str]:
     """Normalize a collection of file or directory patterns.
 
     Parameters
@@ -56,8 +52,8 @@ def _parse_patterns(patterns: str | Iterable[str]) -> set[str]:
 
     Returns
     -------
-    set[str]
-        Normalized patterns with Windows back-slashes converted to forward-slashes and duplicates removed.
+    list[str]
+        Normalized patterns with Windows back-slashes converted to forward-slashes.
 
     """
     # Treat a lone string as the iterable [string]
@@ -65,9 +61,9 @@ def _parse_patterns(patterns: str | Iterable[str]) -> set[str]:
         patterns = [patterns]
 
     # Flatten, split on commas/whitespace, strip empties, normalise slashes
-    return {
+    return [
         part.replace("\\", "/")
         for pat in patterns
         for part in _PATTERN_SPLIT_RE.split(pat.strip())
         if part  # discard empty tokens
-    }
+    ]
