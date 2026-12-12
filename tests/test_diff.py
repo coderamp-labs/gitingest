@@ -9,11 +9,11 @@ from typing import TYPE_CHECKING
 import git
 import pytest
 
-from gitingest.diff import ingest_diff
+from gitingest.diff import ChangedFile, DiffStatus, ingest_diff
 from gitingest.entrypoint import ingest_async
 from gitingest.query_parser import parse_remote_repo
 from gitingest.schemas import IngestionQuery
-from gitingest.utils.query_parser_utils import parse_compare_range
+from gitingest.utils.query_parser_utils import normalize_host_path_parts, parse_compare_range
 
 if TYPE_CHECKING:
     from unittest.mock import AsyncMock
@@ -68,6 +68,36 @@ async def test_parse_remote_compare_url(stub_resolve_sha: dict[str, AsyncMock]) 
     assert query.diff_b == "def456"
     assert query.commit == "def456"
     stub_resolve_sha["head"].assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "diff_a", "diff_b"),
+    [
+        ("https://gitlab.com/user/repo/-/compare/abc...def", "abc", "def"),
+        ("https://bitbucket.org/user/repo/branches/compare/abc..def", "abc", "def"),
+    ],
+)
+async def test_parse_remote_compare_urls_other_hosts(
+    url: str,
+    diff_a: str,
+    diff_b: str,
+    stub_resolve_sha: dict[str, AsyncMock],
+) -> None:
+    """Parse GitLab ``/-/compare`` and Bitbucket ``/branches/compare`` URLs."""
+    query = await parse_remote_repo(url)
+
+    assert query.type == "compare"
+    assert query.diff_a == diff_a
+    assert query.diff_b == diff_b
+    stub_resolve_sha["head"].assert_not_awaited()
+
+
+def test_normalize_host_path_parts() -> None:
+    """Strip GitLab ``-`` and Bitbucket ``branches`` prefixes."""
+    assert normalize_host_path_parts(["-", "compare", "a...b"]) == ["compare", "a...b"]
+    assert normalize_host_path_parts(["branches", "compare", "a..b"]) == ["compare", "a..b"]
+    assert normalize_host_path_parts(["compare", "a..b"]) == ["compare", "a..b"]
 
 
 def test_ingest_diff_includes_unchanged_context(tmp_path: Path) -> None:
@@ -266,3 +296,79 @@ async def test_ingest_async_changed_only_include_deleted(tmp_path: Path) -> None
     )
 
     assert "soon gone" in content
+
+
+def test_ingest_diff_changed_only_empty(tmp_path: Path) -> None:
+    """Changed-only mode reports ``(no changed files)`` when everything is filtered out."""
+    _, commit_a, commit_b = _make_repo_with_history(tmp_path)
+    query = IngestionQuery(
+        local_path=tmp_path / "repo",
+        slug="repo",
+        id=uuid.uuid4(),
+        diff_a=commit_a,
+        diff_b=commit_b,
+        ignore_patterns={"*"},
+        changed_only=True,
+    )
+
+    summary, tree, content = ingest_diff(query)
+
+    assert "Files changed: 0" in summary
+    assert "(no changed files)" in tree
+    assert content == ""
+
+
+def test_ingest_diff_subpath_includes_renames_out(tmp_path: Path) -> None:
+    """A file moved out of ``subpath`` is still included via its old path."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    repo = git.Repo.init(repo_dir)
+    repo.git.config("user.email", "test@example.com")
+    repo.git.config("user.name", "Test User")
+
+    src = repo_dir / "src"
+    src.mkdir()
+    (src / "foo.py").write_text("print(1)\n", encoding="utf-8")
+    (repo_dir / "keep.txt").write_text("ok\n", encoding="utf-8")
+    repo.index.add(["src/foo.py", "keep.txt"])
+    commit_a = repo.index.commit("initial").hexsha
+
+    archive = repo_dir / "archive"
+    archive.mkdir()
+    (src / "foo.py").rename(archive / "foo.py")
+    repo.index.remove(["src/foo.py"])
+    repo.index.add(["archive/foo.py"])
+    commit_b = repo.index.commit("move").hexsha
+
+    query = IngestionQuery(
+        local_path=repo_dir,
+        slug="repo",
+        id=uuid.uuid4(),
+        diff_a=commit_a,
+        diff_b=commit_b,
+        subpath="/src",
+        changed_only=True,
+        omit_deleted=False,
+    )
+
+    _, tree, content = ingest_diff(query)
+
+    assert "[RENAMED]" in tree or "src/foo.py" in tree
+    assert "src/foo.py" in content or "archive/foo.py" in content
+
+
+def test_should_include_changed_file_uses_old_path(tmp_path: Path) -> None:
+    """Include-pattern / subpath matching considers rename source paths."""
+    from gitingest.diff import _should_include_changed_file
+
+    query = IngestionQuery(
+        local_path=tmp_path,
+        slug="repo",
+        id=uuid.uuid4(),
+        subpath="/src",
+    )
+    item = ChangedFile(status=DiffStatus.RENAMED, path="archive/foo.py", old_path="src/foo.py")
+    assert _should_include_changed_file(item, query) is True
+
+    outside = ChangedFile(status=DiffStatus.MODIFIED, path="docs/readme.md")
+    assert _should_include_changed_file(outside, query) is False

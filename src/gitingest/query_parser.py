@@ -16,6 +16,7 @@ from gitingest.utils.query_parser_utils import (
     _get_user_and_repo_from_path,
     _is_valid_git_commit_hash,
     _normalise_source,
+    normalize_host_path_parts,
     parse_compare_range,
 )
 
@@ -68,7 +69,7 @@ async def parse_remote_repo(source: str, token: str | None = None) -> IngestionQ
         id=_id,
     )
 
-    path_parts = parsed_url.path.strip("/").split("/")[2:]
+    path_parts = normalize_host_path_parts(parsed_url.path.strip("/").split("/")[2:])
 
     # main branch
     if not path_parts:
@@ -82,7 +83,10 @@ async def parse_remote_repo(source: str, token: str | None = None) -> IngestionQ
         msg = f"Warning: Issues and pull requests are not yet supported: {url}. Returning repository root."
         return await _fallback_to_root(query, token=token, warn_msg=msg)
 
-    # Two-commit comparison: /compare/<commitA>..<commitB>
+    # Two-commit comparison:
+    #   GitHub:    /compare/<commitA>..<commitB>
+    #   GitLab:    /-/compare/<commitA>...<commitB>  (``-`` stripped above)
+    #   Bitbucket: /branches/compare/<commitA>..<commitB>  (normalized above)
     if query.type == PathKind.COMPARE:
         if not path_parts:
             msg = f"Compare URL is missing a commit range: {url}. Expected /compare/<commitA>..<commitB>."

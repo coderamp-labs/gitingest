@@ -171,10 +171,18 @@ async def _perform_post_clone_operations(
                 "Fetching compare commits",
                 extra={"diff_a": config.diff_a, "diff_b": config.diff_b},
             )
-            # Depth 1 is enough for `git diff A B`, which only needs the two trees.
-            # This clone has no history between the refs, so merge-base (`A...B`)
-            # cannot be computed locally.
-            repo.git.fetch("--depth=1", "origin", config.diff_a, config.diff_b)
+            try:
+                # Depth 1 is enough for `git diff A B`, which only needs the two trees.
+                # This clone has no history between the refs, so merge-base (`A...B`)
+                # cannot be computed locally.
+                repo.git.fetch("--depth=1", "origin", config.diff_a, config.diff_b)
+            except git.GitCommandError as exc:
+                msg = (
+                    f"Failed to fetch compare refs {config.diff_a!r} and {config.diff_b!r}. "
+                    "They may not exist, may have been force-pushed away, or the remote may "
+                    f"not allow fetching by SHA. Original error: {exc}"
+                )
+                raise RuntimeError(msg) from exc
             # Resolve refs to full SHAs for stable diff output / caching.
             resolved_a = repo.git.rev_parse(config.diff_a)
             resolved_b = repo.git.rev_parse(config.diff_b)

@@ -65,6 +65,7 @@ def generate_s3_file_path(
     subpath: str,
     include_patterns: set[str] | None,
     ignore_patterns: set[str],
+    compare_options: str | None = None,
 ) -> str:
     """Generate S3 file path with proper naming convention.
 
@@ -92,6 +93,9 @@ def generate_s3_file_path(
         Set of patterns specifying which files to include.
     ignore_patterns : set[str]
         Set of patterns specifying which files to exclude.
+    compare_options : str | None
+        Optional compare-mode options (e.g. omit_deleted/changed_only) included in the
+        patterns hash so cache entries do not collide across compare settings.
 
     Returns
     -------
@@ -113,6 +117,8 @@ def generate_s3_file_path(
     # Create hash of exclude/include patterns for uniqueness
     patterns_str = f"include:{sorted(include_patterns) if include_patterns else []}"
     patterns_str += f"exclude:{sorted(ignore_patterns)}"
+    if compare_options:
+        patterns_str += f"compare:{compare_options}"
     patterns_hash = hashlib.sha256(patterns_str.encode()).hexdigest()[:16]
     subpath_hash = hashlib.sha256(subpath.encode()).hexdigest()[:16]
 

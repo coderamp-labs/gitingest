@@ -97,14 +97,14 @@ def ingest_diff(query: IngestionQuery) -> tuple[str, str, str]:
     query.diff_b = diff_b
     query.commit = f"{diff_a}..{diff_b}"
 
-    changed_files = _list_changed_files(repo, diff_a, diff_b)
+    changed_files, binary_paths = _list_changed_files(repo, diff_a, diff_b)
     changed_by_path = {
-        item.path: item for item in changed_files if _should_include_path(item.path, query)
+        item.path: item for item in changed_files if _should_include_changed_file(item, query)
     }
     deleted_items = [
         item
         for item in changed_files
-        if item.status == DiffStatus.DELETED and _should_include_path(item.path, query)
+        if item.status == DiffStatus.DELETED and _should_include_changed_file(item, query)
     ]
 
     if query.changed_only:
@@ -113,6 +113,7 @@ def ingest_diff(query: IngestionQuery) -> tuple[str, str, str]:
             query,
             changed_by_path=changed_by_path,
             deleted_items=deleted_items,
+            binary_paths=binary_paths,
             diff_a=diff_a,
             diff_b=diff_b,
         )
@@ -122,6 +123,7 @@ def ingest_diff(query: IngestionQuery) -> tuple[str, str, str]:
             query,
             changed_by_path=changed_by_path,
             deleted_items=deleted_items,
+            binary_paths=binary_paths,
             diff_a=diff_a,
             diff_b=diff_b,
         )
@@ -139,6 +141,7 @@ def _format_full_snapshot(
     *,
     changed_by_path: dict[str, ChangedFile],
     deleted_items: list[ChangedFile],
+    binary_paths: set[str],
     diff_a: str,
     diff_b: str,
 ) -> tuple[str, str, str]:
@@ -191,6 +194,7 @@ def _format_full_snapshot(
         query,
         node=root_node,
         changed_by_path=changed_by_path,
+        binary_paths=binary_paths,
         diff_a=diff_a,
         diff_b=diff_b,
     )
@@ -251,6 +255,7 @@ def _format_changed_only(
     *,
     changed_by_path: dict[str, ChangedFile],
     deleted_items: list[ChangedFile],
+    binary_paths: set[str],
     diff_a: str,
     diff_b: str,
 ) -> tuple[str, str, str]:
@@ -265,16 +270,26 @@ def _format_changed_only(
     sections: list[str] = []
     tree_lines: list[str] = ["Changed files:", f"└── {query.slug}/"]
 
-    for index, item in enumerate(items):
-        is_last = index == len(items) - 1
-        branch = "└── " if is_last else "├── "
-        label = _status_label(item.status)
-        display = item.path if not item.old_path else f"{item.old_path} → {item.path}"
-        tree_lines.append(f"    {branch}{label} {display}")
+    if not items:
+        tree_lines.append("    └── (no changed files)")
+    else:
+        for index, item in enumerate(items):
+            is_last = index == len(items) - 1
+            branch = "└── " if is_last else "├── "
+            label = _status_label(item.status)
+            display = item.path if not item.old_path else f"{item.old_path} → {item.path}"
+            tree_lines.append(f"    {branch}{label} {display}")
 
-        section = _format_changed_file(repo, query, item, diff_a=diff_a, diff_b=diff_b)
-        if section:
-            sections.append(section)
+            section = _format_changed_file(
+                repo,
+                query,
+                item,
+                binary_paths=binary_paths,
+                diff_a=diff_a,
+                diff_b=diff_b,
+            )
+            if section:
+                sections.append(section)
 
     tree = "\n".join(tree_lines) + "\n"
     content = "\n".join(sections)
@@ -334,6 +349,7 @@ def _gather_compare_contents(
     *,
     node: FileSystemNode,
     changed_by_path: dict[str, ChangedFile],
+    binary_paths: set[str],
     diff_a: str,
     diff_b: str,
 ) -> str:
@@ -345,6 +361,7 @@ def _gather_compare_contents(
                 query,
                 node=child,
                 changed_by_path=changed_by_path,
+                binary_paths=binary_paths,
                 diff_a=diff_a,
                 diff_b=diff_b,
             )
@@ -357,16 +374,23 @@ def _gather_compare_contents(
     rel = str(node.path_str).replace("\\", "/")
     changed = changed_by_path.get(rel)
     if changed:
-        return _format_changed_file(repo, query, changed, diff_a=diff_a, diff_b=diff_b)
+        return _format_changed_file(
+            repo,
+            query,
+            changed,
+            binary_paths=binary_paths,
+            diff_a=diff_a,
+            diff_b=diff_b,
+        )
     return node.content_string
 
 
-def _list_changed_files(repo: git.Repo, diff_a: str, diff_b: str) -> list[ChangedFile]:
-    """Return changed paths classified via ``git diff --name-status``."""
-    output = repo.git.diff("--name-status", diff_a, diff_b)
+def _list_changed_files(repo: git.Repo, diff_a: str, diff_b: str) -> tuple[list[ChangedFile], set[str]]:
+    """Return changed paths and a set of binary paths via name-status + one numstat."""
+    name_status = repo.git.diff("--name-status", diff_a, diff_b)
     results: list[ChangedFile] = []
 
-    for line in output.splitlines():
+    for line in name_status.splitlines():
         if not line.strip():
             continue
         parts = line.split("\t")
@@ -382,7 +406,41 @@ def _list_changed_files(repo: git.Repo, diff_a: str, diff_b: str) -> list[Change
         elif len(parts) >= _NAME_STATUS_PATH_COLS:
             results.append(ChangedFile(status=status, path=parts[1]))
 
-    return results
+    binary_paths = _binary_paths_from_numstat(repo, diff_a, diff_b)
+    return results, binary_paths
+
+
+def _binary_paths_from_numstat(repo: git.Repo, diff_a: str, diff_b: str) -> set[str]:
+    """Return paths git reports as binary via a single ``--numstat`` invocation."""
+    binary_paths: set[str] = set()
+    try:
+        numstat = repo.git.diff("--numstat", diff_a, diff_b)
+    except git.GitCommandError:
+        return binary_paths
+
+    for line in numstat.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) < 3 or parts[0] != "-" or parts[1] != "-":
+            continue
+        path_field = parts[2]
+        if " => " in path_field:
+            old_path, new_path = path_field.split(" => ", 1)
+            binary_paths.add(old_path)
+            binary_paths.add(new_path)
+        else:
+            binary_paths.add(path_field)
+
+    return binary_paths
+
+
+def _should_include_changed_file(item: ChangedFile, query: IngestionQuery) -> bool:
+    """Include a change if either the new or old path matches query filters."""
+    candidates = [item.path]
+    if item.old_path:
+        candidates.append(item.old_path)
+    return any(_should_include_path(path, query) for path in candidates)
 
 
 def _should_include_path(rel_path: str, query: IngestionQuery) -> bool:
@@ -417,6 +475,7 @@ def _format_changed_file(
     query: IngestionQuery,
     item: ChangedFile,
     *,
+    binary_paths: set[str],
     diff_a: str,
     diff_b: str,
 ) -> str:
@@ -435,7 +494,14 @@ def _format_changed_file(
             ],
         )
 
-    if _is_oversized_or_binary(repo, item, diff_a=diff_a, diff_b=diff_b, max_file_size=query.max_file_size):
+    if _is_oversized_or_binary(
+        repo,
+        item,
+        binary_paths=binary_paths,
+        diff_a=diff_a,
+        diff_b=diff_b,
+        max_file_size=query.max_file_size,
+    ):
         return "\n".join(
             [
                 SEPARATOR,
@@ -481,12 +547,13 @@ def _is_oversized_or_binary(
     repo: git.Repo,
     item: ChangedFile,
     *,
+    binary_paths: set[str],
     diff_a: str,
     diff_b: str,
     max_file_size: int,
 ) -> bool:
     """Return ``True`` if either side of the change is binary or too large."""
-    if _is_binary_diff(repo, diff_a, diff_b, item.path):
+    if item.path in binary_paths or (item.old_path and item.old_path in binary_paths):
         return True
 
     refs_and_paths: list[tuple[str, str]] = []
@@ -496,16 +563,6 @@ def _is_oversized_or_binary(
         refs_and_paths.append((diff_b, item.path))
 
     return any(_blob_exceeds_size(repo, ref, path, max_file_size) for ref, path in refs_and_paths)
-
-
-def _is_binary_diff(repo: git.Repo, diff_a: str, diff_b: str, path: str) -> bool:
-    """Return ``True`` when git reports a binary change for ``path``."""
-    try:
-        probe = repo.git.diff("--numstat", diff_a, diff_b, "--", path)
-    except git.GitCommandError:
-        return False
-    # Binary files are reported as "-\t-\tpath"
-    return probe.strip().startswith("-\t-")
 
 
 def _blob_exceeds_size(repo: git.Repo, ref: str, path: str, max_file_size: int) -> bool:

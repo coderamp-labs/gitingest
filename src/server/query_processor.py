@@ -44,6 +44,13 @@ def _cleanup_repository(clone_config: CloneConfig) -> None:
         logger.exception("Could not delete repository", extra={"local_path": str(clone_config.local_path)})
 
 
+def _compare_cache_options(query: IngestionQuery) -> str | None:
+    """Return compare-mode options for S3 cache keying, or ``None`` when not comparing."""
+    if not (query.diff_a and query.diff_b):
+        return None
+    return f"omit_deleted={query.omit_deleted},changed_only={query.changed_only}"
+
+
 async def _check_s3_cache(
     query: IngestionQuery,
     input_text: str,
@@ -177,6 +184,7 @@ def _store_digest_content(
             subpath=query.subpath,
             include_patterns=query.include_patterns,
             ignore_patterns=query.ignore_patterns,
+            compare_options=_compare_cache_options(query),
         )
         s3_url = upload_to_s3(content=digest_content, s3_file_path=s3_file_path, ingest_id=query.id)
 
