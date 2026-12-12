@@ -46,7 +46,8 @@ async def ingest_async(
     token: str | None = None,
     output: str | None = None,
     diff: tuple[str, str] | None = None,
-    omit_deleted: bool = True,
+    omit_deleted: bool | None = None,
+    changed_only: bool = False,
 ) -> tuple[str, str, str]:
     """Ingest a source and process its contents.
 
@@ -80,10 +81,14 @@ async def ingest_async(
         If ``"-"`` (dash), the results are written to ``stdout``.
         If ``None``, the results are not written to a file.
     diff : tuple[str, str] | None
-        Optional pair of commits/refs ``(commit_a, commit_b)`` to compare as full-context unified diffs.
-        Overrides a ``/compare/`` range found in a remote URL when both are provided.
-    omit_deleted : bool
-        If ``True`` (default), omit deleted file contents from compare output to save tokens.
+        Optional pair of commits/refs ``(commit_a, commit_b)``. Builds a full snapshot at
+        ``commit_b`` with changed files as full-context unified diffs. Overrides a
+        ``/compare/`` range found in a remote URL when both are provided.
+    omit_deleted : bool | None
+        If ``True``, omit deleted file contents from compare output. If ``None`` (default),
+        deleted bodies are included for full-snapshot compare and omitted for ``changed_only``.
+    changed_only : bool
+        If ``True``, compare mode emits only changed files (default: ``False``).
 
     Returns
     -------
@@ -118,7 +123,9 @@ async def ingest_async(
         exclude_patterns=exclude_patterns,
         include_patterns=include_patterns,
     )
-    query.omit_deleted = omit_deleted
+    query.changed_only = changed_only
+    # Full snapshot includes deleted bodies; changed-only omits them unless overridden.
+    query.omit_deleted = changed_only if omit_deleted is None else omit_deleted
 
     if diff:
         query.diff_a, query.diff_b = diff
@@ -179,7 +186,8 @@ def ingest(
     token: str | None = None,
     output: str | None = None,
     diff: tuple[str, str] | None = None,
-    omit_deleted: bool = True,
+    omit_deleted: bool | None = None,
+    changed_only: bool = False,
 ) -> tuple[str, str, str]:
     """Provide a synchronous wrapper around ``ingest_async``.
 
@@ -213,9 +221,13 @@ def ingest(
         If ``"-"`` (dash), the results are written to ``stdout``.
         If ``None``, the results are not written to a file.
     diff : tuple[str, str] | None
-        Optional pair of commits/refs ``(commit_a, commit_b)`` to compare as full-context unified diffs.
-    omit_deleted : bool
-        If ``True`` (default), omit deleted file contents from compare output to save tokens.
+        Optional pair of commits/refs ``(commit_a, commit_b)``. Builds a full snapshot at
+        ``commit_b`` with changed files as full-context unified diffs.
+    omit_deleted : bool | None
+        If ``True``, omit deleted file contents from compare output. If ``None`` (default),
+        deleted bodies are included for full-snapshot compare and omitted for ``changed_only``.
+    changed_only : bool
+        If ``True``, compare mode emits only changed files (default: ``False``).
 
     Returns
     -------
@@ -244,6 +256,7 @@ def ingest(
             output=output,
             diff=diff,
             omit_deleted=omit_deleted,
+            changed_only=changed_only,
         ),
     )
 

@@ -1,15 +1,19 @@
-"""Generate full-context unified diffs between two git commits."""
+"""Generate full-codebase digests with embedded full-context unified diffs."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 import git
 
+from gitingest.ingestion import _process_node
 from gitingest.output_formatter import _create_summary_prefix, _format_token_count
+from gitingest.schemas import FileSystemNode, FileSystemNodeType, FileSystemStats
 from gitingest.schemas.filesystem import SEPARATOR
+from gitingest.utils.compat_func import readlink
 from gitingest.utils.ingestion_utils import _should_exclude, _should_include
 from gitingest.utils.logging_config import get_logger
 
@@ -45,7 +49,11 @@ class ChangedFile:
 
 
 def ingest_diff(query: IngestionQuery) -> tuple[str, str, str]:
-    """Build a digest of full-context diffs between ``query.diff_a`` and ``query.diff_b``.
+    """Build a digest of ``diff_b`` with changed files as full-context unified diffs.
+
+    By default this is a full-codebase snapshot at ``diff_b`` (same filtering as a normal
+    ingest) with changed paths rendered as unified diffs instead of plain file bodies.
+    Pass ``query.changed_only=True`` to emit only changed files.
 
     Parameters
     ----------
@@ -55,7 +63,7 @@ def ingest_diff(query: IngestionQuery) -> tuple[str, str, str]:
     Returns
     -------
     tuple[str, str, str]
-        Summary, changed-file tree, and concatenated diff content.
+        Summary, directory tree, and concatenated file/diff content.
 
     Raises
     ------
@@ -69,7 +77,12 @@ def ingest_diff(query: IngestionQuery) -> tuple[str, str, str]:
 
     logger.info(
         "Starting compare ingestion",
-        extra={"slug": query.slug, "diff_a": query.diff_a, "diff_b": query.diff_b},
+        extra={
+            "slug": query.slug,
+            "diff_a": query.diff_a,
+            "diff_b": query.diff_b,
+            "changed_only": query.changed_only,
+        },
     )
 
     try:
@@ -85,13 +98,175 @@ def ingest_diff(query: IngestionQuery) -> tuple[str, str, str]:
     query.commit = f"{diff_a}..{diff_b}"
 
     changed_files = _list_changed_files(repo, diff_a, diff_b)
-    filtered = [item for item in changed_files if _should_include_path(item.path, query)]
+    changed_by_path = {
+        item.path: item for item in changed_files if _should_include_path(item.path, query)
+    }
+    deleted_items = [
+        item
+        for item in changed_files
+        if item.status == DiffStatus.DELETED and _should_include_path(item.path, query)
+    ]
+
+    if query.changed_only:
+        summary, tree, content = _format_changed_only(
+            repo,
+            query,
+            changed_by_path=changed_by_path,
+            deleted_items=deleted_items,
+            diff_a=diff_a,
+            diff_b=diff_b,
+        )
+    else:
+        summary, tree, content = _format_full_snapshot(
+            repo,
+            query,
+            changed_by_path=changed_by_path,
+            deleted_items=deleted_items,
+            diff_a=diff_a,
+            diff_b=diff_b,
+        )
+
+    logger.info(
+        "Compare ingestion completed",
+        extra={"slug": query.slug, "files_changed": len(changed_by_path)},
+    )
+    return summary, tree, content
+
+
+def _format_full_snapshot(
+    repo: git.Repo,
+    query: IngestionQuery,
+    *,
+    changed_by_path: dict[str, ChangedFile],
+    deleted_items: list[ChangedFile],
+    diff_a: str,
+    diff_b: str,
+) -> tuple[str, str, str]:
+    """Ingest the ``diff_b`` worktree and embed diffs for changed paths."""
+    subpath = Path(query.subpath.strip("/")).as_posix()
+    path = query.local_path / subpath
+    if not path.exists():
+        msg = f"{query.slug} cannot be found"
+        raise ValueError(msg)
+
+    root_node = FileSystemNode(
+        name=path.name,
+        type=FileSystemNodeType.DIRECTORY,
+        path_str=str(path.relative_to(query.local_path)),
+        path=path,
+    )
+    stats = FileSystemStats()
+    _process_node(node=root_node, query=query, stats=stats)
+
+    subpath = query.subpath.strip("/")
+    for item in sorted(deleted_items, key=lambda entry: entry.path):
+        rel_path = item.path.replace("\\", "/")
+        prefix = f"{subpath}/"
+        nested = rel_path[len(prefix) :] if subpath and rel_path.startswith(prefix) else rel_path
+        parts = PurePosixPath(nested).parts
+        if not parts:
+            continue
+        parent = root_node
+        for depth, part in enumerate(parts[:-1]):
+            parent = _ensure_directory_child(parent, query, part, depth=depth + 1, root=root_node)
+        parent.children.append(
+            FileSystemNode(
+                name=parts[-1],
+                type=FileSystemNodeType.FILE,
+                path_str=rel_path,
+                path=query.local_path / rel_path,
+                file_count=1,
+                depth=parent.depth + 1,
+            ),
+        )
+    _recount_snapshot(root_node)
+
+    tree = "Directory structure:\n" + _create_compare_tree(
+        query,
+        node=root_node,
+        changed_by_path=changed_by_path,
+    )
+    content = _gather_compare_contents(
+        repo,
+        query,
+        node=root_node,
+        changed_by_path=changed_by_path,
+        diff_a=diff_a,
+        diff_b=diff_b,
+    )
+    if content and not content.endswith("\n"):
+        content += "\n"
+
+    summary = _create_summary_prefix(query)
+    summary += f"Files analyzed: {root_node.file_count}\n"
+    summary += f"Files changed: {len(changed_by_path)}\n"
+    token_estimate = _format_token_count(tree + content)
+    if token_estimate:
+        summary += f"\nEstimated tokens: {token_estimate}"
+    return summary, tree, content
+
+
+def _ensure_directory_child(
+    parent: FileSystemNode,
+    query: IngestionQuery,
+    name: str,
+    *,
+    depth: int,
+    root: FileSystemNode,
+) -> FileSystemNode:
+    """Return the directory child named ``name``, creating it when the parent was deleted too."""
+    for child in parent.children:
+        if child.type == FileSystemNodeType.DIRECTORY and child.name == name:
+            return child
+    if parent is root:
+        base = query.subpath.strip("/")
+    else:
+        base = str(parent.path_str).replace("\\", "/")
+    path_str = f"{base}/{name}" if base else name
+    created = FileSystemNode(
+        name=name,
+        type=FileSystemNodeType.DIRECTORY,
+        path_str=path_str,
+        path=query.local_path / path_str,
+        depth=depth,
+    )
+    parent.children.append(created)
+    return created
+
+
+def _recount_snapshot(node: FileSystemNode) -> int:
+    """Recompute file and directory counts after inserting deleted paths."""
+    if node.type != FileSystemNodeType.DIRECTORY:
+        return node.file_count or 1
+    total = sum(_recount_snapshot(child) for child in node.children)
+    node.file_count = total
+    node.dir_count = sum(1 + child.dir_count for child in node.children if child.type == FileSystemNodeType.DIRECTORY)
+    node.sort_children()
+    return total
+
+
+def _format_changed_only(
+    repo: git.Repo,
+    query: IngestionQuery,
+    *,
+    changed_by_path: dict[str, ChangedFile],
+    deleted_items: list[ChangedFile],
+    diff_a: str,
+    diff_b: str,
+) -> tuple[str, str, str]:
+    """Emit only changed files (no unchanged snapshot context)."""
+    items = sorted(changed_by_path.values(), key=lambda entry: entry.path)
+    # Ensure deleted entries are present even if somehow missing from the map values set.
+    seen = {item.path for item in items}
+    for item in deleted_items:
+        if item.path not in seen:
+            items.append(item)
 
     sections: list[str] = []
     tree_lines: list[str] = ["Changed files:", f"└── {query.slug}/"]
 
-    for index, item in enumerate(filtered):
-        is_last = index == len(filtered) - 1
+    for index, item in enumerate(items):
+        is_last = index == len(items) - 1
         branch = "└── " if is_last else "├── "
         label = _status_label(item.status)
         display = item.path if not item.old_path else f"{item.old_path} → {item.path}"
@@ -107,17 +282,83 @@ def ingest_diff(query: IngestionQuery) -> tuple[str, str, str]:
         content += "\n"
 
     summary = _create_summary_prefix(query)
-    summary += f"Files changed: {len(filtered)}\n"
-
+    summary += f"Files changed: {len(items)}\n"
     token_estimate = _format_token_count(tree + content)
     if token_estimate:
         summary += f"\nEstimated tokens: {token_estimate}"
-
-    logger.info(
-        "Compare ingestion completed",
-        extra={"slug": query.slug, "files_changed": len(filtered)},
-    )
     return summary, tree, content
+
+
+def _create_compare_tree(
+    query: IngestionQuery,
+    *,
+    node: FileSystemNode,
+    changed_by_path: dict[str, ChangedFile],
+    prefix: str = "",
+    is_last: bool = True,
+) -> str:
+    """Build a directory tree, annotating changed paths with status labels."""
+    if not node.name:
+        node.name = query.slug
+
+    current_prefix = "└── " if is_last else "├── "
+    display_name = node.name
+    if node.type == FileSystemNodeType.DIRECTORY:
+        display_name += "/"
+    elif node.type == FileSystemNodeType.SYMLINK:
+        display_name += " -> " + readlink(node.path).name
+    else:
+        rel = str(node.path_str).replace("\\", "/")
+        changed = changed_by_path.get(rel)
+        if changed:
+            display_name = f"{_status_label(changed.status)} {display_name}"
+
+    tree_str = f"{prefix}{current_prefix}{display_name}\n"
+
+    if node.type == FileSystemNodeType.DIRECTORY and node.children:
+        child_prefix = prefix + ("    " if is_last else "│   ")
+        for index, child in enumerate(node.children):
+            tree_str += _create_compare_tree(
+                query,
+                node=child,
+                changed_by_path=changed_by_path,
+                prefix=child_prefix,
+                is_last=index == len(node.children) - 1,
+            )
+    return tree_str
+
+
+def _gather_compare_contents(
+    repo: git.Repo,
+    query: IngestionQuery,
+    *,
+    node: FileSystemNode,
+    changed_by_path: dict[str, ChangedFile],
+    diff_a: str,
+    diff_b: str,
+) -> str:
+    """Gather plain contents for unchanged files and diffs for changed ones."""
+    if node.type == FileSystemNodeType.DIRECTORY:
+        return "\n".join(
+            _gather_compare_contents(
+                repo,
+                query,
+                node=child,
+                changed_by_path=changed_by_path,
+                diff_a=diff_a,
+                diff_b=diff_b,
+            )
+            for child in node.children
+        )
+
+    if node.type == FileSystemNodeType.SYMLINK:
+        return node.content_string
+
+    rel = str(node.path_str).replace("\\", "/")
+    changed = changed_by_path.get(rel)
+    if changed:
+        return _format_changed_file(repo, query, changed, diff_a=diff_a, diff_b=diff_b)
+    return node.content_string
 
 
 def _list_changed_files(repo: git.Repo, diff_a: str, diff_b: str) -> list[ChangedFile]:
@@ -147,7 +388,6 @@ def _list_changed_files(repo: git.Repo, diff_a: str, diff_b: str) -> list[Change
 def _should_include_path(rel_path: str, query: IngestionQuery) -> bool:
     """Apply include/exclude patterns to a repo-relative path."""
     path = query.local_path / rel_path
-    # Pattern helpers expect paths under local_path; for deleted files the path may not exist.
     if query.include_patterns and not _should_include(path, query.local_path, query.include_patterns):
         return False
     if query.ignore_patterns and _should_exclude(path, query.local_path, query.ignore_patterns):
@@ -207,7 +447,6 @@ def _format_changed_file(
         )
 
     try:
-        # Prefer the path that exists on the side being diffed.
         path_args = [item.path]
         if item.old_path:
             path_args = [item.old_path, item.path]

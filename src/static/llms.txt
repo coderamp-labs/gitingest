@@ -185,13 +185,19 @@ gitingest https://github.com/user/repo -o my_analysis.txt
 # Ultra-concise example for small files only
 gitingest https://github.com/user/repo -i "*.py" -s 51200 -o -
 
-# Compare two commits/refs as full-context unified diffs (ideal for PR / regression review)
+# Compare two commits/refs: full snapshot at commitB with embedded full-context diffs
 gitingest https://github.com/user/repo --diff abc123 def456 -o -
 gitingest . --diff HEAD~1 HEAD -i "src/**/*.py" -o -
 gitingest https://github.com/user/repo/compare/abc123..def456 -o -
 
-# Include deleted file bodies in compare output (omitted by default to save tokens)
-gitingest https://github.com/user/repo --diff abc123 def456 --include-deleted -o -
+# Omit deleted file bodies from a full-snapshot compare
+gitingest https://github.com/user/repo --diff abc123 def456 --exclude-deleted -o -
+
+# Only changed files (skip unchanged snapshot context; deleted bodies omitted)
+gitingest https://github.com/user/repo --diff abc123 def456 --changed-only -o -
+
+# Include deleted bodies in a changed-only digest
+gitingest https://github.com/user/repo --diff abc123 def456 --changed-only --include-deleted -o -
 ```
 
 **Key Parameters for AI Agents**:
@@ -201,8 +207,10 @@ gitingest https://github.com/user/repo --diff abc123 def456 --include-deleted -o
 - `-b` / `--branch`: Specify branch to analyze (defaults to repository's default branch)
 - `-t` / `--token`: GitHub personal access token for private repositories
 - `-o` / `--output`: Stream to STDOUT with `-` (default saves to `digest.txt`)
-- `--diff <commitA> <commitB>`: Compare two refs; output full-context unified diffs (`git diff -U999999`) for changed files only
-- `--include-deleted`: With `--diff`, include deleted file contents (omitted by default)
+- `--diff <commitA> <commitB>`: Full snapshot at `<commitB>` with changed files as full-context unified diffs (`git diff -U999999`)
+- `--exclude-deleted`: With `--diff`, omit deleted file contents (included by default in full-snapshot mode)
+- `--changed-only`: With `--diff`, emit only changed files; deleted bodies omitted by default
+- `--include-deleted`: With `--changed-only`, include deleted file contents
 
 ### 4.2 Python Package (Best for Code Integration)
 ```python
@@ -240,12 +248,13 @@ def stream_process_repo(repo_url: str):
     for file_content in split_content(content):
         yield analyze_file(file_content)
 
-# Compare two commits for PR / regression review
+# Compare two commits for PR / regression review (full snapshot + embedded diffs)
 def review_commit_range(repo_url: str, base: str, head: str):
     summary, tree, content = ingest(
         repo_url,
         diff=(base, head),
-        omit_deleted=True,  # skip deleted file bodies (default)
+        # omit_deleted defaults to False here; True when changed_only=True
+        changed_only=False,  # include unchanged files for cross-file context (default)
     )
     return summary, tree, content
 

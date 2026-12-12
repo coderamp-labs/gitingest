@@ -55,7 +55,11 @@ class IngestionQuery(BaseModel):  # pylint: disable=too-many-instance-attributes
     diff_b : str | None
         Target commit/ref for a two-commit comparison (default: ``None``).
     omit_deleted : bool
-        If ``True``, omit deleted file contents from compare output (default: ``True``).
+        If ``True``, omit deleted file contents from compare output. Default is ``False``
+        for full-snapshot compare; ``changed_only`` mode typically sets this to ``True``.
+    changed_only : bool
+        If ``True``, compare mode emits only changed files (default: ``False`` — include
+        unchanged files from ``diff_b`` for full-codebase context).
 
     """
 
@@ -78,7 +82,8 @@ class IngestionQuery(BaseModel):  # pylint: disable=too-many-instance-attributes
     s3_url: str | None = None
     diff_a: str | None = None
     diff_b: str | None = None
-    omit_deleted: bool = Field(default=True)
+    omit_deleted: bool = Field(default=False)
+    changed_only: bool = Field(default=False)
 
     def extract_clone_config(self) -> CloneConfig:
         """Extract the relevant fields for the CloneConfig object.

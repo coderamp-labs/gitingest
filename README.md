@@ -45,7 +45,7 @@ You can also replace `hub` with `ingest` in any GitHub URL to access the corresp
 
 - **Easy code context**: Get a text digest from a Git repository URL or a directory
 - **Smart Formatting**: Optimized output format for LLM prompts
-- **Commit comparison**: Compare two refs and emit full-context unified diffs for LLM review
+- **Commit comparison**: Full codebase snapshot with changed files as full-context unified diffs
 - **Statistics about**:
   - File and directory structure
   - Size of the extract
@@ -140,8 +140,9 @@ gitingest https://github.com/username/repo-with-submodules --include-submodules
 By default, files listed in `.gitignore` are skipped. Use `--include-gitignored` if you
 need those files in the digest.
 
-To compare two commits (or any refs) and produce full-context unified diffs instead of a
-full-repo dump:
+To compare two commits (or any refs), gitingest builds a **full snapshot at the second
+ref** and renders changed files as full-context unified diffs (so callers, schemas, and
+other untouched context stay in the digest):
 
 ```bash
 # Local repository
@@ -152,11 +153,22 @@ gitingest https://github.com/user/repo --diff abc123 def456 -o -
 
 # Or via compare URL (also works with ... as used on GitHub)
 gitingest https://github.com/user/repo/compare/abc123..def456 -o -
+
+# Only changed files (no unchanged snapshot context; deleted bodies omitted)
+gitingest . --diff HEAD~1 HEAD --changed-only -o -
+
+# Omit deleted file bodies from a full-snapshot compare
+gitingest . --diff HEAD~1 HEAD --exclude-deleted -o -
+
+# Include deleted bodies in a changed-only digest
+gitingest . --diff HEAD~1 HEAD --changed-only --include-deleted -o -
 ```
 
-Deleted file bodies are omitted by default to save tokens. Pass `--include-deleted` if you
-need them. Existing include/exclude patterns, size limits, and gitignore rules still apply;
-unchanged files are skipped.
+Deleted file bodies are included by default in full-snapshot compare (useful when reviewing
+refactors). Pass `--exclude-deleted` to omit them. `--changed-only` emits a minimal
+changed-files digest and omits deleted bodies unless you also pass `--include-deleted`.
+Existing include/exclude patterns, size limits, and gitignore rules still apply to both
+changed and unchanged files.
 
 By default, the digest is written to a text file (`digest.txt`) in your current working directory. You can customize the output in two ways:
 
@@ -198,11 +210,12 @@ summary, tree, content = ingest("https://github.com/username/private-repo")
 # Include repository submodules
 summary, tree, content = ingest("https://github.com/username/repo-with-submodules", include_submodules=True)
 
-# Compare two commits as full-context unified diffs
+# Compare two commits: full snapshot at def456 with embedded diffs
 summary, tree, content = ingest(
     "https://github.com/username/repo",
     diff=("abc123", "def456"),
-    # omit_deleted=True by default; set False to include deleted file bodies
+    # omit_deleted=False by default for full snapshot; True when changed_only=True
+    # changed_only=False by default; set True for changed-files-only output
 )
 ```
 

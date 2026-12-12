@@ -30,7 +30,9 @@ class _CLIArgs(TypedDict):
     token: str | None
     output: str | None
     diff: tuple[str, str] | None
+    exclude_deleted: bool
     include_deleted: bool
+    changed_only: bool
 
 
 @click.command()
@@ -83,13 +85,31 @@ class _CLIArgs(TypedDict):
     nargs=2,
     type=str,
     default=None,
-    help="Compare two commits/refs and output full-context unified diffs: --diff <commitA> <commitB>",
+    help=(
+        "Compare two commits/refs: full snapshot at <commitB> with changed files as "
+        "full-context unified diffs. --diff <commitA> <commitB>"
+    ),
+)
+@click.option(
+    "--exclude-deleted",
+    is_flag=True,
+    default=False,
+    help="Omit deleted file contents from --diff / compare output (included by default in full-snapshot mode).",
 )
 @click.option(
     "--include-deleted",
     is_flag=True,
     default=False,
-    help="Include deleted file contents in --diff / compare output (omitted by default to save tokens).",
+    help="Include deleted file contents with --changed-only (omitted by default in that mode).",
+)
+@click.option(
+    "--changed-only",
+    is_flag=True,
+    default=False,
+    help=(
+        "With --diff, emit only changed files (no unchanged snapshot context). "
+        "Deleted file bodies are omitted by default in this mode."
+    ),
 )
 def main(**cli_kwargs: Unpack[_CLIArgs]) -> None:
     """Run the CLI entry point to analyze a repo / directory and dump its contents.
@@ -125,9 +145,12 @@ def main(**cli_kwargs: Unpack[_CLIArgs]) -> None:
     Include submodules:
         $ gitingest https://github.com/user/repo --include-submodules
 
-    Compare two commits (full-context unified diffs):
+    Compare two commits (full snapshot + embedded full-context diffs):
         $ gitingest https://github.com/user/repo --diff abc123 def456
         $ gitingest . --diff HEAD~1 HEAD
+        $ gitingest . --diff HEAD~1 HEAD --changed-only
+        $ gitingest . --diff HEAD~1 HEAD --exclude-deleted
+        $ gitingest . --diff HEAD~1 HEAD --changed-only --include-deleted
 
     """
     asyncio.run(_async_main(**cli_kwargs))
@@ -145,7 +168,9 @@ async def _async_main(
     token: str | None = None,
     output: str | None = None,
     diff: tuple[str, str] | None = None,
+    exclude_deleted: bool = False,
     include_deleted: bool = False,
+    changed_only: bool = False,
 ) -> None:
     """Analyze a directory or repository and create a text dump of its contents.
 
@@ -176,9 +201,13 @@ async def _async_main(
         The path where the output file will be written (default: ``digest.txt`` in current directory).
         Use ``"-"`` to write to ``stdout``.
     diff : tuple[str, str] | None
-        Optional ``(commit_a, commit_b)`` pair for full-context unified diff output.
+        Optional ``(commit_a, commit_b)`` pair for compare mode (full snapshot + embedded diffs).
+    exclude_deleted : bool
+        If ``True``, omit deleted file contents from full-snapshot compare output (default: ``False``).
     include_deleted : bool
-        If ``True``, include deleted file contents in compare output (default: ``False``).
+        If ``True``, include deleted file contents with ``--changed-only`` (default: ``False``).
+    changed_only : bool
+        If ``True``, compare mode emits only changed files (default: ``False``).
 
     Raises
     ------
@@ -193,10 +222,23 @@ async def _async_main(
 
         output_target = output if output is not None else OUTPUT_FILE_NAME
 
+        if exclude_deleted and include_deleted:
+            msg = "--exclude-deleted and --include-deleted cannot be used together"
+            raise ValueError(msg)
+
         if output_target == "-":
             click.echo("Analyzing source, preparing output for stdout...", err=True)
         else:
             click.echo(f"Analyzing source, output will be written to '{output_target}'...", err=True)
+
+        # Full snapshot: include deleted unless --exclude-deleted.
+        # --changed-only: omit deleted unless --include-deleted.
+        if exclude_deleted:
+            omit_deleted = True
+        elif include_deleted:
+            omit_deleted = False
+        else:
+            omit_deleted = changed_only
 
         summary, _, _ = await ingest_async(
             source,
@@ -209,7 +251,8 @@ async def _async_main(
             token=token,
             output=output_target,
             diff=diff,
-            omit_deleted=not include_deleted,
+            omit_deleted=omit_deleted,
+            changed_only=changed_only,
         )
     except Exception as exc:
         # Convert any exception into Click.Abort so that exit status is non-zero

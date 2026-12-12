@@ -70,40 +70,8 @@ async def test_parse_remote_compare_url(stub_resolve_sha: dict[str, AsyncMock]) 
     stub_resolve_sha["head"].assert_not_awaited()
 
 
-def test_ingest_diff_local_repo(tmp_path: Path) -> None:
-    """Local compare output marks added/deleted/modified and omits unchanged files."""
-    _, commit_a, commit_b = _make_repo_with_history(tmp_path)
-    query = IngestionQuery(
-        local_path=tmp_path / "repo",
-        slug="repo",
-        id=uuid.uuid4(),
-        diff_a=commit_a,
-        diff_b=commit_b,
-        ignore_patterns={"*.log"},
-        omit_deleted=True,
-    )
-
-    summary, tree, content = ingest_diff(query)
-
-    assert "Files changed: 3" in summary
-    assert "[ADDED] added.txt" in tree
-    assert "[DELETED] deleted.txt" in tree
-    assert "[MODIFIED] modified.txt" in tree
-    assert "keep.txt" not in tree
-    assert "ignored.log" not in tree
-
-    assert "[ADDED] FILE: added.txt" in content
-    assert "+brand new" in content
-    assert "[MODIFIED] FILE: modified.txt" in content
-    assert "-version one" in content
-    assert "+version two" in content
-    assert "[DELETED] FILE: deleted.txt" in content
-    assert "[Deleted file contents omitted]" in content
-    assert "soon gone" not in content
-
-
-def test_ingest_diff_include_deleted(tmp_path: Path) -> None:
-    """When omit_deleted is False, deleted file bodies appear in the unified diff."""
+def test_ingest_diff_includes_unchanged_context(tmp_path: Path) -> None:
+    """Default compare mode is a full snapshot with embedded diffs; deleted bodies included."""
     _, commit_a, commit_b = _make_repo_with_history(tmp_path)
     query = IngestionQuery(
         local_path=tmp_path / "repo",
@@ -115,25 +83,186 @@ def test_ingest_diff_include_deleted(tmp_path: Path) -> None:
         omit_deleted=False,
     )
 
+    summary, tree, content = ingest_diff(query)
+
+    assert "Files analyzed:" in summary
+    assert "Files changed: 3" in summary
+    assert "Directory structure:" in tree
+    assert "keep.txt" in tree
+    assert "[ADDED] added.txt" in tree
+    assert "[DELETED] deleted.txt" in tree
+    assert "[MODIFIED] modified.txt" in tree
+    assert "ignored.log" not in tree
+
+    # Unchanged file: plain contents, no unified-diff markers
+    assert "FILE: keep.txt" in content
+    assert "unchanged" in content
+    assert "+unchanged" not in content
+
+    # Changed files: labeled unified diffs
+    assert "[ADDED] FILE: added.txt" in content
+    assert "+brand new" in content
+    assert "[MODIFIED] FILE: modified.txt" in content
+    assert "-version one" in content
+    assert "+version two" in content
+    assert "[DELETED] FILE: deleted.txt" in content
+    assert "soon gone" in content
+
+
+def test_ingest_diff_nests_deleted_files(tmp_path: Path) -> None:
+    """Deleted files stay under their parent directory in the snapshot tree."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    repo = git.Repo.init(repo_dir)
+    repo.git.config("user.email", "test@example.com")
+    repo.git.config("user.name", "Test User")
+
+    src = repo_dir / "src" / "gitingest"
+    src.mkdir(parents=True)
+    (src / "old_module.py").write_text("legacy\n", encoding="utf-8")
+    (repo_dir / "keep.txt").write_text("ok\n", encoding="utf-8")
+    repo.index.add(["src/gitingest/old_module.py", "keep.txt"])
+    commit_a = repo.index.commit("initial").hexsha
+
+    repo.index.remove(["src/gitingest/old_module.py"])
+    (src / "old_module.py").unlink()
+    commit_b = repo.index.commit("delete nested").hexsha
+
+    query = IngestionQuery(
+        local_path=repo_dir,
+        slug="repo",
+        id=uuid.uuid4(),
+        diff_a=commit_a,
+        diff_b=commit_b,
+        omit_deleted=False,
+    )
+
+    _, tree, content = ingest_diff(query)
+
+    src_at = tree.index("src/")
+    package_at = tree.index("gitingest/", src_at)
+    deleted_at = tree.index("[DELETED] old_module.py", package_at)
+    assert src_at < package_at < deleted_at
+    assert "[DELETED] FILE: src/gitingest/old_module.py" in content
+    assert "legacy" in content
+
+
+def test_ingest_diff_exclude_deleted(tmp_path: Path) -> None:
+    """``omit_deleted`` replaces deleted bodies with a placeholder."""
+    _, commit_a, commit_b = _make_repo_with_history(tmp_path)
+    query = IngestionQuery(
+        local_path=tmp_path / "repo",
+        slug="repo",
+        id=uuid.uuid4(),
+        diff_a=commit_a,
+        diff_b=commit_b,
+        ignore_patterns={"*.log"},
+        omit_deleted=True,
+    )
+
     _, _, content = ingest_diff(query)
 
+    assert "[DELETED] FILE: deleted.txt" in content
+    assert "[Deleted file contents omitted]" in content
+    assert "soon gone" not in content
+
+
+def test_ingest_diff_changed_only(tmp_path: Path) -> None:
+    """``changed_only`` skips unchanged snapshot files and omits deleted bodies by default."""
+    _, commit_a, commit_b = _make_repo_with_history(tmp_path)
+    query = IngestionQuery(
+        local_path=tmp_path / "repo",
+        slug="repo",
+        id=uuid.uuid4(),
+        diff_a=commit_a,
+        diff_b=commit_b,
+        ignore_patterns={"*.log"},
+        changed_only=True,
+        omit_deleted=True,
+    )
+
+    summary, tree, content = ingest_diff(query)
+
+    assert "Files changed: 3" in summary
+    assert "Changed files:" in tree
+    assert "keep.txt" not in tree
+    assert "FILE: keep.txt" not in content
+    assert "[MODIFIED] FILE: modified.txt" in content
+    assert "[Deleted file contents omitted]" in content
+    assert "soon gone" not in content
+
+
+def test_ingest_diff_changed_only_include_deleted(tmp_path: Path) -> None:
+    """``changed_only`` can include deleted bodies when ``omit_deleted`` is False."""
+    _, commit_a, commit_b = _make_repo_with_history(tmp_path)
+    query = IngestionQuery(
+        local_path=tmp_path / "repo",
+        slug="repo",
+        id=uuid.uuid4(),
+        diff_a=commit_a,
+        diff_b=commit_b,
+        ignore_patterns={"*.log"},
+        changed_only=True,
+        omit_deleted=False,
+    )
+
+    _, tree, content = ingest_diff(query)
+
+    assert "keep.txt" not in tree
     assert "[DELETED] FILE: deleted.txt" in content
     assert "soon gone" in content
 
 
 @pytest.mark.asyncio
-async def test_ingest_async_diff_cli_option(tmp_path: Path) -> None:
-    """``ingest_async(..., diff=(a, b))`` produces compare output for a local repo."""
+async def test_ingest_async_diff_defaults(tmp_path: Path) -> None:
+    """``ingest_async(..., diff=(a, b))`` includes unchanged context and deleted bodies."""
     _, commit_a, commit_b = _make_repo_with_history(tmp_path)
 
     summary, tree, content = await ingest_async(
         str(tmp_path / "repo"),
         diff=(commit_a, commit_b),
         exclude_patterns={"*.log"},
-        omit_deleted=True,
         output=None,
     )
 
     assert "Compare:" in summary
+    assert "keep.txt" in tree
     assert "[MODIFIED] modified.txt" in tree
-    assert "@@" in content or "-version one" in content
+    assert "FILE: keep.txt" in content
+    assert "-version one" in content
+    assert "soon gone" in content
+
+
+@pytest.mark.asyncio
+async def test_ingest_async_changed_only_omits_deleted(tmp_path: Path) -> None:
+    """``changed_only=True`` defaults to omitting deleted file bodies."""
+    _, commit_a, commit_b = _make_repo_with_history(tmp_path)
+
+    _, tree, content = await ingest_async(
+        str(tmp_path / "repo"),
+        diff=(commit_a, commit_b),
+        exclude_patterns={"*.log"},
+        changed_only=True,
+        output=None,
+    )
+
+    assert "keep.txt" not in tree
+    assert "[Deleted file contents omitted]" in content
+    assert "soon gone" not in content
+
+
+@pytest.mark.asyncio
+async def test_ingest_async_changed_only_include_deleted(tmp_path: Path) -> None:
+    """``changed_only=True`` with ``omit_deleted=False`` includes deleted bodies."""
+    _, commit_a, commit_b = _make_repo_with_history(tmp_path)
+
+    _, _, content = await ingest_async(
+        str(tmp_path / "repo"),
+        diff=(commit_a, commit_b),
+        exclude_patterns={"*.log"},
+        changed_only=True,
+        omit_deleted=False,
+        output=None,
+    )
+
+    assert "soon gone" in content

@@ -59,6 +59,14 @@ def test_cli_writes_file(
     assert sarif_file.exists() is expect_file, f"{OUTPUT_FILE_NAME} existence did not match expectation"
 
 
+def test_cli_rejects_conflicting_deleted_flags() -> None:
+    """``--exclude-deleted`` and ``--include-deleted`` cannot both be set."""
+    result = _invoke_isolated_cli_runner([".", "--exclude-deleted", "--include-deleted"])
+
+    assert result.exit_code != 0
+    assert "--exclude-deleted and --include-deleted cannot be used together" in result.stderr
+
+
 def test_cli_with_stdout_output() -> None:
     """Test CLI invocation with output directed to STDOUT."""
     output_file = Path(OUTPUT_FILE_NAME)
