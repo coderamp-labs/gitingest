@@ -10,8 +10,9 @@ from typing import TYPE_CHECKING
 import git
 
 from gitingest.config import MAX_FILES, MAX_TOTAL_SIZE_BYTES
+from gitingest.ingestion import _process_node
 from gitingest.output_formatter import _create_summary_prefix, _format_token_count
-from gitingest.schemas import FileSystemNode, FileSystemNodeType
+from gitingest.schemas import DiffTarget, FileSystemNode, FileSystemNodeType, FileSystemStats
 from gitingest.schemas.filesystem import SEPARATOR
 from gitingest.utils.file_utils import _decodes, _get_preferred_encodings
 from gitingest.utils.ingestion_utils import _should_exclude, _should_include
@@ -26,6 +27,7 @@ logger = get_logger(__name__)
 _FULL_CONTEXT_UNIFIED = "999999"
 _NAME_STATUS_PATH_COLS = 2
 _NAME_STATUS_RENAME_COLS = 3
+_NUMSTAT_MIN_COLS = 3
 _BLOB_SAMPLE_BYTES = 1024
 
 
@@ -50,16 +52,16 @@ class ChangedFile:
 
 
 def ingest_diff(query: IngestionQuery) -> tuple[str, str, str]:
-    """Build a digest of ``diff_b`` with changed files as full-context unified diffs.
+    """Build a digest of the compare target with changed files as full-context unified diffs.
 
-    By default this is a full-codebase snapshot at ``diff_b`` (same filtering as a normal
-    ingest) with changed paths rendered as unified diffs instead of plain file bodies.
+    By default this is a full-codebase snapshot at the compare target (commit tree, working
+    tree, or index) with changed paths rendered as unified diffs instead of plain file bodies.
     Pass ``query.changed_only=True`` to emit only changed files.
 
     Parameters
     ----------
     query : IngestionQuery
-        Parsed query with ``diff_a``, ``diff_b``, and filter settings populated.
+        Parsed query with ``diff_a``, ``diff_target``, and filter settings populated.
 
     Returns
     -------
@@ -69,11 +71,29 @@ def ingest_diff(query: IngestionQuery) -> tuple[str, str, str]:
     Raises
     ------
     ValueError
-        If compare refs are missing or the local path is not a git repository.
+        If compare refs are missing, the target is invalid for a remote URL, or the local
+        path is not a git repository.
 
     """
-    if not query.diff_a or not query.diff_b:
-        msg = "Compare mode requires both diff_a and diff_b refs"
+    if not query.diff_a:
+        msg = "Compare mode requires a base ref (diff_a)"
+        raise ValueError(msg)
+
+    target = query.diff_target
+    if target is None and query.diff_b:
+        target = DiffTarget.COMMIT
+        query.diff_target = target
+    if target is None:
+        msg = "Compare mode requires diff_target (commit, worktree, or index)"
+        raise ValueError(msg)
+    if target == DiffTarget.COMMIT and not query.diff_b:
+        msg = "Commit compare requires both diff_a and diff_b refs"
+        raise ValueError(msg)
+    if target in {DiffTarget.WORKTREE, DiffTarget.INDEX} and query.url:
+        msg = (
+            "Working-tree and staged (--cached) compares require a local repository; "
+            "remote URLs have no working tree or index"
+        )
         raise ValueError(msg)
 
     logger.info(
@@ -82,6 +102,7 @@ def ingest_diff(query: IngestionQuery) -> tuple[str, str, str]:
             "slug": query.slug,
             "diff_a": query.diff_a,
             "diff_b": query.diff_b,
+            "diff_target": target.value,
             "changed_only": query.changed_only,
         },
     )
@@ -93,15 +114,20 @@ def ingest_diff(query: IngestionQuery) -> tuple[str, str, str]:
         raise ValueError(msg) from exc
 
     diff_a = repo.git.rev_parse(query.diff_a)
-    diff_b = repo.git.rev_parse(query.diff_b)
     query.diff_a = diff_a
-    query.diff_b = diff_b
-    query.commit = f"{diff_a}..{diff_b}"
+    if target == DiffTarget.COMMIT:
+        diff_b = repo.git.rev_parse(query.diff_b)
+        query.diff_b = diff_b
+        query.commit = f"{diff_a}..{diff_b}"
+    elif target == DiffTarget.WORKTREE:
+        query.diff_b = None
+        query.commit = f"{diff_a}..WORKTREE"
+    else:
+        query.diff_b = None
+        query.commit = f"{diff_a}..INDEX"
 
-    changed_files, binary_paths = _list_changed_files(repo, diff_a, diff_b)
-    changed_by_path = {
-        item.path: item for item in changed_files if _should_include_changed_file(item, query)
-    }
+    changed_files, binary_paths = _list_changed_files(repo, query)
+    changed_by_path = {item.path: item for item in changed_files if _should_include_changed_file(item, query)}
     deleted_items = [
         item
         for item in changed_files
@@ -115,8 +141,6 @@ def ingest_diff(query: IngestionQuery) -> tuple[str, str, str]:
             changed_by_path=changed_by_path,
             deleted_items=deleted_items,
             binary_paths=binary_paths,
-            diff_a=diff_a,
-            diff_b=diff_b,
         )
     else:
         summary, tree, content = _format_full_snapshot(
@@ -125,8 +149,6 @@ def ingest_diff(query: IngestionQuery) -> tuple[str, str, str]:
             changed_by_path=changed_by_path,
             deleted_items=deleted_items,
             binary_paths=binary_paths,
-            diff_a=diff_a,
-            diff_b=diff_b,
         )
 
     logger.info(
@@ -143,22 +165,51 @@ def _format_full_snapshot(
     changed_by_path: dict[str, ChangedFile],
     deleted_items: list[ChangedFile],
     binary_paths: set[str],
-    diff_a: str,
-    diff_b: str,
 ) -> tuple[str, str, str]:
-    """Build a snapshot from ``diff_b``'s git tree and embed diffs for changed paths.
+    """Build a snapshot from the compare target and embed diffs for changed paths."""
+    root_node = _build_snapshot_root(repo, query)
+    _append_deleted_nodes(root_node, query, deleted_items)
 
-    Unchanged file contents are read via git (``ls-tree`` / blob lookup) so a dirty or
-    differently-checked-out working tree cannot leak into the digest.
-    """
-    tree_paths = _list_commit_paths(repo, diff_b, query.subpath)
+    tree = "Directory structure:\n" + _create_compare_tree(
+        query,
+        node=root_node,
+        changed_by_path=changed_by_path,
+    )
+    content = _gather_compare_contents(
+        repo,
+        query,
+        node=root_node,
+        changed_by_path=changed_by_path,
+        binary_paths=binary_paths,
+    )
+    if content and not content.endswith("\n"):
+        content += "\n"
+
+    summary = _create_summary_prefix(query)
+    summary += f"Files analyzed: {root_node.file_count}\n"
+    summary += f"Files changed: {len(changed_by_path)}\n"
+    token_estimate = _format_token_count(tree + content)
+    if token_estimate:
+        summary += f"\nEstimated tokens: {token_estimate}"
+    return summary, tree, content
+
+
+def _build_snapshot_root(repo: git.Repo, query: IngestionQuery) -> FileSystemNode:
+    """Build the snapshot directory tree for the active compare target."""
+    if query.diff_target == DiffTarget.WORKTREE:
+        return _build_worktree_root(query)
+
+    if query.diff_target == DiffTarget.COMMIT and query.diff_b:
+        tree_paths = _list_commit_paths(repo, query.diff_b, query.subpath)
+    else:
+        tree_paths = _list_index_paths(repo, query.subpath)
+
     included_paths: list[str] = []
     total_size = 0
-
     for rel_path in tree_paths:
         if not _should_include_path(rel_path, query):
             continue
-        size = _blob_size(repo, diff_b, rel_path)
+        size = _target_file_size(repo, query, rel_path)
         if size is None:
             continue
         if size > query.max_file_size:
@@ -173,11 +224,21 @@ def _format_full_snapshot(
         included_paths.append(rel_path)
         total_size += size
 
-    root_node = _build_tree_from_paths(included_paths, query)
+    return _build_tree_from_paths(included_paths, query)
 
+
+def _append_deleted_nodes(
+    root_node: FileSystemNode,
+    query: IngestionQuery,
+    deleted_items: list[ChangedFile],
+) -> None:
+    """Insert deleted paths under their parent directories in the snapshot tree."""
+    existing = _collect_file_paths(root_node)
     subpath = query.subpath.strip("/")
     for item in sorted(deleted_items, key=lambda entry: entry.path):
         rel_path = item.path.replace("\\", "/")
+        if rel_path in existing:
+            continue
         prefix = f"{subpath}/"
         nested = rel_path[len(prefix) :] if subpath and rel_path.startswith(prefix) else rel_path
         parts = PurePosixPath(nested).parts
@@ -198,30 +259,33 @@ def _format_full_snapshot(
         )
     _recount_snapshot(root_node)
 
-    tree = "Directory structure:\n" + _create_compare_tree(
-        query,
-        node=root_node,
-        changed_by_path=changed_by_path,
-    )
-    content = _gather_compare_contents(
-        repo,
-        query,
-        node=root_node,
-        changed_by_path=changed_by_path,
-        binary_paths=binary_paths,
-        diff_a=diff_a,
-        diff_b=diff_b,
-    )
-    if content and not content.endswith("\n"):
-        content += "\n"
 
-    summary = _create_summary_prefix(query)
-    summary += f"Files analyzed: {root_node.file_count}\n"
-    summary += f"Files changed: {len(changed_by_path)}\n"
-    token_estimate = _format_token_count(tree + content)
-    if token_estimate:
-        summary += f"\nEstimated tokens: {token_estimate}"
-    return summary, tree, content
+def _build_worktree_root(query: IngestionQuery) -> FileSystemNode:
+    """Walk the working tree on disk (same filters as a normal local ingest)."""
+    path = query.local_path
+    subpath = query.subpath.strip("/")
+    if subpath and subpath != ".":
+        path = path / subpath
+
+    root_node = FileSystemNode(
+        name=path.name if path != query.local_path else query.slug,
+        type=FileSystemNodeType.DIRECTORY,
+        path_str=str(path.relative_to(query.local_path)) if path != query.local_path else query.slug,
+        path=path,
+    )
+    stats = FileSystemStats()
+    _process_node(node=root_node, query=query, stats=stats)
+    return root_node
+
+
+def _collect_file_paths(node: FileSystemNode) -> set[str]:
+    """Return all file path_str values under ``node``."""
+    if node.type == FileSystemNodeType.FILE:
+        return {str(node.path_str).replace("\\", "/")}
+    paths: set[str] = set()
+    for child in node.children:
+        paths.update(_collect_file_paths(child))
+    return paths
 
 
 def _ensure_directory_child(
@@ -270,8 +334,6 @@ def _format_changed_only(
     changed_by_path: dict[str, ChangedFile],
     deleted_items: list[ChangedFile],
     binary_paths: set[str],
-    diff_a: str,
-    diff_b: str,
 ) -> tuple[str, str, str]:
     """Emit only changed files (no unchanged snapshot context)."""
     items = sorted(changed_by_path.values(), key=lambda entry: entry.path)
@@ -299,8 +361,6 @@ def _format_changed_only(
                 query,
                 item,
                 binary_paths=binary_paths,
-                diff_a=diff_a,
-                diff_b=diff_b,
             )
             if section:
                 sections.append(section)
@@ -330,6 +390,21 @@ def _list_commit_paths(repo: git.Repo, ref: str, subpath: str) -> list[str]:
         logger.warning("Failed to list tree", extra={"ref": ref, "error": str(exc)})
         return []
     return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+def _list_index_paths(repo: git.Repo, subpath: str) -> list[str]:
+    """Return repo-relative file paths currently in the index."""
+    try:
+        output = repo.git.ls_files()
+    except git.GitCommandError as exc:
+        logger.warning("Failed to list index", extra={"error": str(exc)})
+        return []
+    paths = [line.strip() for line in output.splitlines() if line.strip()]
+    cleaned = subpath.strip("/")
+    if cleaned and cleaned != ".":
+        prefix = f"{cleaned}/"
+        paths = [path for path in paths if path == cleaned or path.startswith(prefix)]
+    return paths
 
 
 def _strip_subpath_prefix(rel_path: str, subpath: str) -> str:
@@ -450,10 +525,8 @@ def _gather_compare_contents(
     node: FileSystemNode,
     changed_by_path: dict[str, ChangedFile],
     binary_paths: set[str],
-    diff_a: str,
-    diff_b: str,
 ) -> str:
-    """Gather blob contents from ``diff_b`` for unchanged files and diffs for changed ones."""
+    """Gather target-side contents for unchanged files and diffs for changed ones."""
     if node.type == FileSystemNodeType.DIRECTORY:
         return "\n".join(
             _gather_compare_contents(
@@ -462,8 +535,6 @@ def _gather_compare_contents(
                 node=child,
                 changed_by_path=changed_by_path,
                 binary_paths=binary_paths,
-                diff_a=diff_a,
-                diff_b=diff_b,
             )
             for child in node.children
         )
@@ -476,15 +547,13 @@ def _gather_compare_contents(
             query,
             changed,
             binary_paths=binary_paths,
-            diff_a=diff_a,
-            diff_b=diff_b,
         )
-    return _format_unchanged_blob(repo, diff_b, rel)
+    return _format_unchanged_target(repo, query, rel)
 
 
-def _format_unchanged_blob(repo: git.Repo, ref: str, rel_path: str) -> str:
-    """Format an unchanged file by reading its blob at ``ref``."""
-    body = _read_blob_text(repo, ref, rel_path)
+def _format_unchanged_target(repo: git.Repo, query: IngestionQuery, rel_path: str) -> str:
+    """Format an unchanged file by reading it from the compare target."""
+    body = _read_target_text(repo, query, rel_path)
     return "\n".join(
         [
             SEPARATOR,
@@ -496,9 +565,9 @@ def _format_unchanged_blob(repo: git.Repo, ref: str, rel_path: str) -> str:
     )
 
 
-def _read_blob_text(repo: git.Repo, ref: str, rel_path: str) -> str:
-    """Return decoded blob text at ``ref:rel_path``, or a placeholder on failure."""
-    data = _read_blob_bytes(repo, ref, rel_path)
+def _read_target_text(repo: git.Repo, query: IngestionQuery, rel_path: str) -> str:
+    """Return decoded text from the compare target for ``rel_path``."""
+    data = _read_target_bytes(repo, query, rel_path)
     if data is None:
         return "Error reading file"
     if data == b"":
@@ -519,10 +588,28 @@ def _read_blob_text(repo: git.Repo, ref: str, rel_path: str) -> str:
         return f"Error reading file with {encoding!r}: {exc}"
 
 
-def _read_blob_bytes(repo: git.Repo, ref: str, rel_path: str) -> bytes | None:
-    """Return raw blob bytes at ``ref:rel_path``, or ``None`` if missing."""
+def _read_target_bytes(repo: git.Repo, query: IngestionQuery, rel_path: str) -> bytes | None:
+    """Return raw bytes from the compare target for ``rel_path``."""
+    target = query.diff_target
+    if target == DiffTarget.COMMIT:
+        if not query.diff_b:
+            return None
+        return _read_blob_bytes(repo, query.diff_b, rel_path)
+    if target == DiffTarget.INDEX:
+        return _read_blob_bytes(repo, "", rel_path, index=True)
+    # Working tree: read from disk.
+    path = query.local_path / rel_path
     try:
-        result = repo.git.cat_file("-p", f"{ref}:{rel_path}", stdout_as_string=False)
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _read_blob_bytes(repo: git.Repo, ref: str, rel_path: str, *, index: bool = False) -> bytes | None:
+    """Return raw blob bytes at ``ref:rel_path`` (or index ``:rel_path``)."""
+    spec = f":{rel_path}" if index else f"{ref}:{rel_path}"
+    try:
+        result = repo.git.cat_file("-p", spec, stdout_as_string=False)
     except git.GitCommandError:
         return None
     if isinstance(result, bytes):
@@ -532,17 +619,51 @@ def _read_blob_bytes(repo: git.Repo, ref: str, rel_path: str) -> bytes | None:
     return None
 
 
-def _blob_size(repo: git.Repo, ref: str, rel_path: str) -> int | None:
-    """Return blob size in bytes, or ``None`` if the path cannot be resolved."""
+def _target_file_size(repo: git.Repo, query: IngestionQuery, rel_path: str) -> int | None:
+    """Return file size in bytes for the compare target, or ``None`` if missing."""
+    target = query.diff_target
+    if target == DiffTarget.COMMIT:
+        if not query.diff_b:
+            return None
+        return _blob_size(repo, query.diff_b, rel_path)
+    if target == DiffTarget.INDEX:
+        return _blob_size(repo, "", rel_path, index=True)
+    path = query.local_path / rel_path
     try:
-        return int(repo.git.cat_file("-s", f"{ref}:{rel_path}").strip())
+        return path.stat().st_size if path.is_file() else None
+    except OSError:
+        return None
+
+
+def _blob_size(repo: git.Repo, ref: str, rel_path: str, *, index: bool = False) -> int | None:
+    """Return blob size in bytes, or ``None`` if the path cannot be resolved."""
+    spec = f":{rel_path}" if index else f"{ref}:{rel_path}"
+    try:
+        return int(repo.git.cat_file("-s", spec).strip())
     except (git.GitCommandError, ValueError):
         return None
 
 
-def _list_changed_files(repo: git.Repo, diff_a: str, diff_b: str) -> tuple[list[ChangedFile], set[str]]:
+def _git_diff_args(query: IngestionQuery, *extra: str) -> list[str]:
+    """Build ``git diff`` arguments for the query's compare target."""
+    args: list[str] = list(extra)
+    if query.diff_target == DiffTarget.INDEX:
+        args.append("--cached")
+    if not query.diff_a:
+        msg = "Compare mode requires a base ref (diff_a)"
+        raise ValueError(msg)
+    args.append(query.diff_a)
+    if query.diff_target == DiffTarget.COMMIT:
+        if not query.diff_b:
+            msg = "Commit compare requires both diff_a and diff_b refs"
+            raise ValueError(msg)
+        args.append(query.diff_b)
+    return args
+
+
+def _list_changed_files(repo: git.Repo, query: IngestionQuery) -> tuple[list[ChangedFile], set[str]]:
     """Return changed paths and a set of binary paths via name-status + one numstat."""
-    name_status = repo.git.diff("--name-status", diff_a, diff_b)
+    name_status = repo.git.diff(*_git_diff_args(query, "--name-status"))
     results: list[ChangedFile] = []
 
     for line in name_status.splitlines():
@@ -561,15 +682,15 @@ def _list_changed_files(repo: git.Repo, diff_a: str, diff_b: str) -> tuple[list[
         elif len(parts) >= _NAME_STATUS_PATH_COLS:
             results.append(ChangedFile(status=status, path=parts[1]))
 
-    binary_paths = _binary_paths_from_numstat(repo, diff_a, diff_b)
+    binary_paths = _binary_paths_from_numstat(repo, query)
     return results, binary_paths
 
 
-def _binary_paths_from_numstat(repo: git.Repo, diff_a: str, diff_b: str) -> set[str]:
+def _binary_paths_from_numstat(repo: git.Repo, query: IngestionQuery) -> set[str]:
     """Return paths git reports as binary via a single ``--numstat`` invocation."""
     binary_paths: set[str] = set()
     try:
-        numstat = repo.git.diff("--numstat", diff_a, diff_b)
+        numstat = repo.git.diff(*_git_diff_args(query, "--numstat"))
     except git.GitCommandError:
         return binary_paths
 
@@ -577,7 +698,7 @@ def _binary_paths_from_numstat(repo: git.Repo, diff_a: str, diff_b: str) -> set[
         if not line.strip():
             continue
         parts = line.split("\t")
-        if len(parts) < 3 or parts[0] != "-" or parts[1] != "-":
+        if len(parts) < _NUMSTAT_MIN_COLS or parts[0] != "-" or parts[1] != "-":
             continue
         path_field = parts[2]
         if " => " in path_field:
@@ -631,8 +752,6 @@ def _format_changed_file(
     item: ChangedFile,
     *,
     binary_paths: set[str],
-    diff_a: str,
-    diff_b: str,
 ) -> str:
     """Format one changed file as a labeled full-context unified diff section."""
     label = _status_label(item.status)
@@ -651,11 +770,9 @@ def _format_changed_file(
 
     if _is_oversized_or_binary(
         repo,
+        query,
         item,
         binary_paths=binary_paths,
-        diff_a=diff_a,
-        diff_b=diff_b,
-        max_file_size=query.max_file_size,
     ):
         return "\n".join(
             [
@@ -671,7 +788,11 @@ def _format_changed_file(
         path_args = [item.path]
         if item.old_path:
             path_args = [item.old_path, item.path]
-        diff_text = repo.git.diff(f"-U{_FULL_CONTEXT_UNIFIED}", diff_a, diff_b, "--", *path_args)
+        diff_text = repo.git.diff(
+            *_git_diff_args(query, f"-U{_FULL_CONTEXT_UNIFIED}"),
+            "--",
+            *path_args,
+        )
     except git.GitCommandError as exc:
         logger.warning("Failed to diff file", extra={"path": item.path, "error": str(exc)})
         return "\n".join(
@@ -700,24 +821,33 @@ def _format_changed_file(
 
 def _is_oversized_or_binary(
     repo: git.Repo,
+    query: IngestionQuery,
     item: ChangedFile,
     *,
     binary_paths: set[str],
-    diff_a: str,
-    diff_b: str,
-    max_file_size: int,
 ) -> bool:
     """Return ``True`` if either side of the change is binary or too large."""
     if item.path in binary_paths or (item.old_path and item.old_path in binary_paths):
         return True
 
-    refs_and_paths: list[tuple[str, str]] = []
-    if item.status != DiffStatus.ADDED:
-        refs_and_paths.append((diff_a, item.old_path or item.path))
-    if item.status != DiffStatus.DELETED:
-        refs_and_paths.append((diff_b, item.path))
+    if (
+        query.diff_a
+        and item.status != DiffStatus.ADDED
+        and _blob_exceeds_size(
+            repo,
+            query.diff_a,
+            item.old_path or item.path,
+            query.max_file_size,
+        )
+    ):
+        return True
 
-    return any(_blob_exceeds_size(repo, ref, path, max_file_size) for ref, path in refs_and_paths)
+    if item.status != DiffStatus.DELETED:
+        size = _target_file_size(repo, query, item.path)
+        if size is not None and size > query.max_file_size:
+            return True
+
+    return False
 
 
 def _blob_exceeds_size(repo: git.Repo, ref: str, path: str, max_file_size: int) -> bool:

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import requests.exceptions
 import tiktoken
 
-from gitingest.schemas import FileSystemNode, FileSystemNodeType
+from gitingest.schemas import DiffTarget, FileSystemNode, FileSystemNodeType
 from gitingest.utils.compat_func import readlink
 from gitingest.utils.logging_config import get_logger
 
@@ -88,8 +88,9 @@ def _create_summary_prefix(query: IngestionQuery, *, single_file: bool = False) 
         # Local scenario
         parts.append(f"Directory: {query.slug}")
 
-    if query.diff_a and query.diff_b:
-        parts.append(f"Compare: {query.diff_a}..{query.diff_b}")
+    compare_line = _compare_summary_line(query)
+    if compare_line:
+        parts.append(compare_line)
     else:
         if query.tag:
             parts.append(f"Tag: {query.tag}")
@@ -103,6 +104,21 @@ def _create_summary_prefix(query: IngestionQuery, *, single_file: bool = False) 
         parts.append(f"Subpath: {query.subpath}")
 
     return "\n".join(parts) + "\n"
+
+
+def _compare_summary_line(query: IngestionQuery) -> str | None:
+    """Return a ``Compare:`` summary line when compare mode is active."""
+    if not query.diff_a or not query.diff_target:
+        return None
+    if query.diff_target == DiffTarget.COMMIT and query.diff_b:
+        return f"Compare: {query.diff_a}..{query.diff_b}"
+    if query.diff_target == DiffTarget.WORKTREE:
+        return f"Compare: {query.diff_a}..WORKTREE"
+    if query.diff_target == DiffTarget.INDEX:
+        return f"Compare: {query.diff_a}..INDEX"
+    if query.diff_b:
+        return f"Compare: {query.diff_a}..{query.diff_b}"
+    return None
 
 
 def _gather_file_contents(node: FileSystemNode) -> str:

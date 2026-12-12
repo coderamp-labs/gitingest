@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal
 
 from gitingest.config import TMP_BASE_PATH
-from gitingest.schemas import IngestionQuery
+from gitingest.schemas import DiffTarget, IngestionQuery
 from gitingest.utils.git_utils import fetch_remote_branches_or_tags, resolve_commit
 from gitingest.utils.logging_config import get_logger
 from gitingest.utils.query_parser_utils import (
@@ -94,6 +94,7 @@ async def parse_remote_repo(source: str, token: str | None = None) -> IngestionQ
         diff_a, diff_b = parse_compare_range("/".join(path_parts))
         query.diff_a = diff_a
         query.diff_b = diff_b
+        query.diff_target = DiffTarget.COMMIT
         # Prefer the target commit for clone/cache identity; both are fetched during clone.
         query.commit = diff_b
         return query

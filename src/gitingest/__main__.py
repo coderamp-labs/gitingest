@@ -29,13 +29,46 @@ class _CLIArgs(TypedDict):
     include_submodules: bool
     token: str | None
     output: str | None
-    diff: tuple[str, str] | None
+    diff: tuple[str, ...]
+    staged: bool
     exclude_deleted: bool
     include_deleted: bool
     changed_only: bool
 
 
-@click.command()
+def _coalesce_diff_args(args: list[str]) -> list[str]:
+    """Rewrite ``--diff A B`` into ``--diff A --diff B`` for Click ``multiple=True``.
+
+    A single value that already contains ``..`` / ``...`` is left as one ``--diff``
+    so ``--diff a..b .`` keeps ``.`` as the source argument.
+    """
+    out: list[str] = []
+    index = 0
+    while index < len(args):
+        if args[index] == "--diff" and index + 1 < len(args):
+            first = args[index + 1]
+            out.append("--diff")
+            out.append(first)
+            index += 2
+            if index < len(args) and not args[index].startswith("-") and ".." not in first:
+                out.append("--diff")
+                out.append(args[index])
+                index += 1
+            continue
+        out.append(args[index])
+        index += 1
+    return out
+
+
+class _DiffAwareCommand(click.Command):
+    """Click command that accepts ``--diff`` with one or two adjacent arguments."""
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        """Coalesce space-separated ``--diff`` refs before normal parsing."""
+        return super().parse_args(ctx, _coalesce_diff_args(args))
+
+
+@click.command(cls=_DiffAwareCommand)
 @click.argument("source", type=str, default=".")
 @click.option(
     "--max-size",
@@ -82,12 +115,24 @@ class _CLIArgs(TypedDict):
 )
 @click.option(
     "--diff",
-    nargs=2,
+    multiple=True,
     type=str,
-    default=None,
     help=(
-        "Compare two commits/refs: full snapshot at <commitB> with changed files as "
-        "full-context unified diffs. --diff <commitA> <commitB>"
+        "Compare refs. One REF diffs against the working tree; two REFs compare commits "
+        "(full snapshot at the second with full-context unified diffs). "
+        "Also accepts A..B as a single value. Examples: --diff origin/main   "
+        "--diff HEAD~1 HEAD   --diff abc123..def456"
+    ),
+)
+@click.option(
+    "--staged",
+    "--cached",
+    is_flag=True,
+    default=False,
+    help=(
+        "Compare against the index (staging area) instead of the working tree "
+        "(git diff --cached). Local repositories only. Optional base via --diff REF "
+        "(default HEAD)."
     ),
 )
 @click.option(
@@ -152,6 +197,12 @@ def main(**cli_kwargs: Unpack[_CLIArgs]) -> None:
         $ gitingest . --diff HEAD~1 HEAD --exclude-deleted
         $ gitingest . --diff HEAD~1 HEAD --changed-only --include-deleted
 
+    Compare against the working tree or index (local repos only):
+        $ gitingest . --diff HEAD
+        $ gitingest . --diff origin/main
+        $ gitingest . --staged
+        $ gitingest . --diff HEAD --staged
+
     """
     asyncio.run(_async_main(**cli_kwargs))
 
@@ -167,7 +218,8 @@ async def _async_main(
     include_submodules: bool = False,
     token: str | None = None,
     output: str | None = None,
-    diff: tuple[str, str] | None = None,
+    diff: tuple[str, ...] | None = None,
+    staged: bool = False,
     exclude_deleted: bool = False,
     include_deleted: bool = False,
     changed_only: bool = False,
@@ -200,8 +252,10 @@ async def _async_main(
     output : str | None
         The path where the output file will be written (default: ``digest.txt`` in current directory).
         Use ``"-"`` to write to ``stdout``.
-    diff : tuple[str, str] | None
-        Optional ``(commit_a, commit_b)`` pair for compare mode (full snapshot + embedded diffs).
+    diff : tuple[str, ...] | None
+        One ref (vs working tree) or two refs (commit compare).
+    staged : bool
+        If ``True``, compare against the index instead of the working tree.
     exclude_deleted : bool
         If ``True``, omit deleted file contents from full-snapshot compare output (default: ``False``).
     include_deleted : bool
@@ -240,6 +294,8 @@ async def _async_main(
         else:
             omit_deleted = changed_only
 
+        diff_arg: tuple[str, ...] | None = diff if diff else None
+
         summary, _, _ = await ingest_async(
             source,
             max_file_size=max_size,
@@ -250,7 +306,8 @@ async def _async_main(
             include_submodules=include_submodules,
             token=token,
             output=output_target,
-            diff=diff,
+            diff=diff_arg,
+            staged=staged,
             omit_deleted=omit_deleted,
             changed_only=changed_only,
         )

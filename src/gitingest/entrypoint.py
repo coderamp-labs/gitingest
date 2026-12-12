@@ -17,12 +17,13 @@ from gitingest.config import MAX_FILE_SIZE
 from gitingest.diff import ingest_diff
 from gitingest.ingestion import ingest_query
 from gitingest.query_parser import parse_local_dir_path, parse_remote_repo
+from gitingest.schemas import DiffTarget
 from gitingest.utils.auth import resolve_token
 from gitingest.utils.compat_func import removesuffix
 from gitingest.utils.ignore_patterns import load_ignore_patterns
 from gitingest.utils.logging_config import get_logger
 from gitingest.utils.pattern_utils import process_patterns
-from gitingest.utils.query_parser_utils import KNOWN_GIT_HOSTS
+from gitingest.utils.query_parser_utils import KNOWN_GIT_HOSTS, parse_compare_range
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -45,7 +46,8 @@ async def ingest_async(
     include_submodules: bool = False,
     token: str | None = None,
     output: str | None = None,
-    diff: tuple[str, str] | None = None,
+    diff: str | tuple[str, ...] | None = None,
+    staged: bool = False,
     omit_deleted: bool | None = None,
     changed_only: bool = False,
 ) -> tuple[str, str, str]:
@@ -80,10 +82,12 @@ async def ingest_async(
         File path where the summary and content should be written.
         If ``"-"`` (dash), the results are written to ``stdout``.
         If ``None``, the results are not written to a file.
-    diff : tuple[str, str] | None
-        Optional pair of commits/refs ``(commit_a, commit_b)``. Builds a full snapshot at
-        ``commit_b`` with changed files as full-context unified diffs. Overrides a
-        ``/compare/`` range found in a remote URL when both are provided.
+    diff : str | tuple[str, ...] | None
+        Compare base/target. One ref diffs against the working tree; two refs (or
+        ``A..B``) compare commits. Overrides a ``/compare/`` range in a remote URL.
+    staged : bool
+        If ``True``, compare against the index (``git diff --cached``) instead of the
+        working tree. Requires a local repository. With no ``diff`` ref, bases on ``HEAD``.
     omit_deleted : bool | None
         If ``True``, omit deleted file contents from compare output. If ``None`` (default),
         deleted bodies are included for full-snapshot compare and omitted for ``changed_only``.
@@ -127,10 +131,7 @@ async def ingest_async(
     # Full snapshot includes deleted bodies; changed-only omits them unless overridden.
     query.omit_deleted = changed_only if omit_deleted is None else omit_deleted
 
-    if diff:
-        query.diff_a, query.diff_b = diff
-        query.type = "compare"
-        query.commit = diff[1]
+    _configure_compare(query, diff=diff, staged=staged)
 
     if query.url:
         _override_branch_and_tag(query, branch=branch, tag=tag)
@@ -145,7 +146,7 @@ async def ingest_async(
             "include_gitignored": include_gitignored,
             "has_include_patterns": bool(query.include_patterns),
             "has_exclude_patterns": bool(query.ignore_patterns),
-            "compare_mode": bool(query.diff_a and query.diff_b),
+            "compare_mode": bool(query.diff_a and query.diff_target),
         },
     )
 
@@ -160,7 +161,7 @@ async def ingest_async(
             _apply_gitignores(query)
 
         logger.info("Processing files and generating output")
-        if query.diff_a and query.diff_b:
+        if query.diff_a and query.diff_target:
             summary, tree, content = ingest_diff(query)
         else:
             summary, tree, content = ingest_query(query)
@@ -185,7 +186,8 @@ def ingest(
     include_submodules: bool = False,
     token: str | None = None,
     output: str | None = None,
-    diff: tuple[str, str] | None = None,
+    diff: str | tuple[str, ...] | None = None,
+    staged: bool = False,
     omit_deleted: bool | None = None,
     changed_only: bool = False,
 ) -> tuple[str, str, str]:
@@ -220,9 +222,11 @@ def ingest(
         File path where the summary and content should be written.
         If ``"-"`` (dash), the results are written to ``stdout``.
         If ``None``, the results are not written to a file.
-    diff : tuple[str, str] | None
-        Optional pair of commits/refs ``(commit_a, commit_b)``. Builds a full snapshot at
-        ``commit_b`` with changed files as full-context unified diffs.
+    diff : str | tuple[str, ...] | None
+        Compare base/target. One ref diffs against the working tree; two refs (or ``A..B``)
+        compare commits.
+    staged : bool
+        If ``True``, compare against the index instead of the working tree.
     omit_deleted : bool | None
         If ``True``, omit deleted file contents from compare output. If ``None`` (default),
         deleted bodies are included for full-snapshot compare and omitted for ``changed_only``.
@@ -255,10 +259,101 @@ def ingest(
             token=token,
             output=output,
             diff=diff,
+            staged=staged,
             omit_deleted=omit_deleted,
             changed_only=changed_only,
         ),
     )
+
+
+_COMMIT_COMPARE_REF_COUNT = 2
+
+
+def _configure_compare(
+    query: IngestionQuery,
+    *,
+    diff: str | tuple[str, ...] | None,
+    staged: bool,
+) -> None:
+    """Apply CLI/API ``diff`` / ``staged`` options onto ``query``.
+
+    Parameters
+    ----------
+    query : IngestionQuery
+        Parsed query to update in place.
+    diff : str | tuple[str, ...] | None
+        One ref (working tree), two refs (commit compare), or ``A..B``.
+    staged : bool
+        If ``True``, compare against the index instead of the working tree.
+
+    Raises
+    ------
+    ValueError
+        If the combination of refs / staged / remote URL is invalid.
+
+    """
+    refs = _normalize_diff_refs(diff)
+    if not refs and not staged:
+        # URL /compare/ may already have set commit compare fields.
+        if query.diff_a and query.diff_b and query.diff_target is None:
+            query.diff_target = DiffTarget.COMMIT
+        return
+
+    if staged:
+        if len(refs) > 1:
+            msg = "--staged / staged=True accepts at most one base ref"
+            raise ValueError(msg)
+        if query.url:
+            msg = "Staged (--cached) compare requires a local repository; remote URLs have no index"
+            raise ValueError(msg)
+        query.diff_a = refs[0] if refs else "HEAD"
+        query.diff_b = None
+        query.diff_target = DiffTarget.INDEX
+        query.type = "compare"
+        query.commit = f"{query.diff_a}..INDEX"
+        return
+
+    if len(refs) == 1:
+        single = refs[0]
+        if ".." in single:
+            diff_a, diff_b = parse_compare_range(single)
+            query.diff_a = diff_a
+            query.diff_b = diff_b
+            query.diff_target = DiffTarget.COMMIT
+            query.type = "compare"
+            query.commit = diff_b
+            return
+        if query.url:
+            msg = (
+                "Working-tree compare requires a local repository; "
+                "remote URLs have no working tree. Pass two refs to compare commits."
+            )
+            raise ValueError(msg)
+        query.diff_a = single
+        query.diff_b = None
+        query.diff_target = DiffTarget.WORKTREE
+        query.type = "compare"
+        query.commit = f"{single}..WORKTREE"
+        return
+
+    if len(refs) == _COMMIT_COMPARE_REF_COUNT:
+        query.diff_a, query.diff_b = refs[0], refs[1]
+        query.diff_target = DiffTarget.COMMIT
+        query.type = "compare"
+        query.commit = refs[1]
+        return
+
+    msg = "--diff accepts at most two refs"
+    raise ValueError(msg)
+
+
+def _normalize_diff_refs(diff: str | tuple[str, ...] | None) -> list[str]:
+    """Normalize ``diff`` API/CLI values into a list of ref strings."""
+    if diff is None:
+        return []
+    if isinstance(diff, str):
+        return [diff] if diff else []
+    return [ref for ref in diff if ref]
 
 
 def _override_branch_and_tag(query: IngestionQuery, branch: str | None, tag: str | None) -> None:
@@ -339,6 +434,7 @@ async def _clone_repo_if_remote(query: IngestionQuery, *, token: str | None) -> 
         if clone_config.diff_a and clone_config.diff_b:
             query.diff_a = clone_config.diff_a
             query.diff_b = clone_config.diff_b
+            query.diff_target = DiffTarget.COMMIT
             query.commit = f"{clone_config.diff_a}..{clone_config.diff_b}"
         try:
             yield

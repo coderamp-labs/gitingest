@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 import uuid
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import git
 import pytest
 
-from gitingest.diff import ChangedFile, DiffStatus, ingest_diff
-from gitingest.entrypoint import ingest_async
+from gitingest.__main__ import _coalesce_diff_args
+from gitingest.diff import ChangedFile, DiffStatus, _should_include_changed_file, ingest_diff
+from gitingest.entrypoint import _configure_compare, ingest_async
 from gitingest.query_parser import parse_remote_repo
-from gitingest.schemas import IngestionQuery
+from gitingest.schemas import DiffTarget, IngestionQuery
 from gitingest.utils.query_parser_utils import normalize_host_path_parts, parse_compare_range
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from unittest.mock import AsyncMock
 
 
@@ -66,6 +67,7 @@ async def test_parse_remote_compare_url(stub_resolve_sha: dict[str, AsyncMock]) 
     assert query.type == "compare"
     assert query.diff_a == "abc123"
     assert query.diff_b == "def456"
+    assert query.diff_target == DiffTarget.COMMIT
     assert query.commit == "def456"
     stub_resolve_sha["head"].assert_not_awaited()
 
@@ -359,8 +361,6 @@ def test_ingest_diff_subpath_includes_renames_out(tmp_path: Path) -> None:
 
 def test_should_include_changed_file_uses_old_path(tmp_path: Path) -> None:
     """Include-pattern / subpath matching considers rename source paths."""
-    from gitingest.diff import _should_include_changed_file
-
     query = IngestionQuery(
         local_path=tmp_path,
         slug="repo",
@@ -404,3 +404,136 @@ def test_ingest_diff_reads_unchanged_from_diff_b_not_workdir(tmp_path: Path) -> 
     assert "FILE: keep.txt" in content
     assert "unchanged" in content
     assert "+brand new" in content
+
+
+def test_ingest_diff_worktree_includes_dirty_and_untracked(tmp_path: Path) -> None:
+    """One-ref compare reads the working tree (including untracked, non-ignored files)."""
+    _, commit_a, _commit_b = _make_repo_with_history(tmp_path)
+    repo_dir = tmp_path / "repo"
+
+    (repo_dir / "keep.txt").write_text("dirty keep\n", encoding="utf-8")
+    (repo_dir / "untracked.md").write_text("new on disk\n", encoding="utf-8")
+    (repo_dir / "modified.txt").write_text("worktree edit\n", encoding="utf-8")
+
+    query = IngestionQuery(
+        local_path=repo_dir,
+        slug="repo",
+        id=uuid.uuid4(),
+        diff_a=commit_a,
+        diff_target=DiffTarget.WORKTREE,
+        ignore_patterns={"*.log"},
+        omit_deleted=False,
+    )
+
+    summary, tree, content = ingest_diff(query)
+
+    assert "WORKTREE" in summary or "Compare:" in summary
+    assert "[MODIFIED] keep.txt" in tree or "[MODIFIED] modified.txt" in tree
+    assert "untracked.md" in tree
+    assert "FILE: untracked.md" in content
+    assert "new on disk" in content
+    assert "dirty keep" in content or "+dirty keep" in content
+    assert "worktree edit" in content
+
+
+def test_ingest_diff_staged_reads_index(tmp_path: Path) -> None:
+    """``--staged`` compares against the index and snapshots index contents."""
+    repo, commit_a, _commit_b = _make_repo_with_history(tmp_path)
+    repo_dir = tmp_path / "repo"
+
+    # Unstaged dirty worktree (must not leak into index snapshot for unchanged paths).
+    (repo_dir / "keep.txt").write_text("unstaged dirty\n", encoding="utf-8")
+    # Staged modification only.
+    (repo_dir / "modified.txt").write_text("staged version\n", encoding="utf-8")
+    repo.index.add(["modified.txt"])
+
+    query = IngestionQuery(
+        local_path=repo_dir,
+        slug="repo",
+        id=uuid.uuid4(),
+        diff_a=commit_a,
+        diff_target=DiffTarget.INDEX,
+        ignore_patterns={"*.log"},
+        omit_deleted=False,
+    )
+
+    summary, tree, content = ingest_diff(query)
+
+    assert "INDEX" in summary or "Compare:" in summary
+    assert "[MODIFIED] modified.txt" in tree
+    assert "staged version" in content
+    assert "unstaged dirty" not in content
+    assert "FILE: keep.txt" in content
+    assert "unchanged" in content
+
+
+@pytest.mark.asyncio
+async def test_ingest_async_worktree_diff(tmp_path: Path) -> None:
+    """``diff='HEAD'`` (one ref) compares against the working tree."""
+    _, _commit_a, commit_b = _make_repo_with_history(tmp_path)
+    repo_dir = tmp_path / "repo"
+    (repo_dir / "modified.txt").write_text("local change\n", encoding="utf-8")
+
+    summary, tree, content = await ingest_async(
+        str(repo_dir),
+        diff=commit_b,
+        exclude_patterns={"*.log"},
+        output=None,
+    )
+
+    assert "WORKTREE" in summary
+    assert "[MODIFIED] modified.txt" in tree
+    assert "local change" in content
+
+
+@pytest.mark.asyncio
+async def test_ingest_async_staged_only(tmp_path: Path) -> None:
+    """``staged=True`` without diff bases on HEAD against the index."""
+    repo, _commit_a, _commit_b = _make_repo_with_history(tmp_path)
+    repo_dir = tmp_path / "repo"
+    (repo_dir / "modified.txt").write_text("index only\n", encoding="utf-8")
+    repo.index.add(["modified.txt"])
+    # Further unstaged edit should not appear in --staged snapshot for this path's diff side…
+    (repo_dir / "modified.txt").write_text("unstaged after staging\n", encoding="utf-8")
+
+    summary, _tree, content = await ingest_async(
+        str(repo_dir),
+        staged=True,
+        exclude_patterns={"*.log"},
+        output=None,
+    )
+
+    assert "INDEX" in summary
+    assert "index only" in content
+    assert "unstaged after staging" not in content
+
+
+def test_configure_compare_rejects_worktree_for_remote_url(tmp_path: Path) -> None:
+    """Working-tree compare is rejected when the query has a remote URL."""
+    query = IngestionQuery(
+        local_path=tmp_path,
+        slug="repo",
+        id=uuid.uuid4(),
+        url="https://github.com/user/repo",
+    )
+    with pytest.raises(ValueError, match="local repository"):
+        _configure_compare(query, diff="HEAD", staged=False)
+
+
+def test_configure_compare_rejects_staged_for_remote_url(tmp_path: Path) -> None:
+    """Staged compare is rejected when the query has a remote URL."""
+    query = IngestionQuery(
+        local_path=tmp_path,
+        slug="repo",
+        id=uuid.uuid4(),
+        url="https://github.com/user/repo",
+    )
+    with pytest.raises(ValueError, match="local repository"):
+        _configure_compare(query, diff=None, staged=True)
+
+
+def test_coalesce_diff_args() -> None:
+    """CLI coalesces ``--diff A B`` into two ``--diff`` values."""
+    assert _coalesce_diff_args([".", "--diff", "a", "b"]) == [".", "--diff", "a", "--diff", "b"]
+    assert _coalesce_diff_args([".", "--diff", "a", "--staged"]) == [".", "--diff", "a", "--staged"]
+    assert _coalesce_diff_args(["--diff", "a..b", "."]) == ["--diff", "a..b", "."]

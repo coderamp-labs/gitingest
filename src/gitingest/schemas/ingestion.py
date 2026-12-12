@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from enum import Enum
 from pathlib import Path  # noqa: TC003 (typing-only-standard-library-import) needed for type checking (pydantic)
 from uuid import UUID  # noqa: TC003 (typing-only-standard-library-import) needed for type checking (pydantic)
 
@@ -9,6 +10,14 @@ from pydantic import BaseModel, Field
 
 from gitingest.config import MAX_FILE_SIZE
 from gitingest.schemas.cloning import CloneConfig
+
+
+class DiffTarget(str, Enum):
+    """Right-hand side of a compare: another commit, the working tree, or the index."""
+
+    COMMIT = "commit"
+    WORKTREE = "worktree"
+    INDEX = "index"
 
 
 class IngestionQuery(BaseModel):  # pylint: disable=too-many-instance-attributes
@@ -51,15 +60,17 @@ class IngestionQuery(BaseModel):  # pylint: disable=too-many-instance-attributes
     s3_url : str | None
         The S3 URL where the digest is stored if S3 is enabled.
     diff_a : str | None
-        Base commit/ref for a two-commit comparison (default: ``None``).
+        Base commit/ref for comparison (default: ``None``).
     diff_b : str | None
-        Target commit/ref for a two-commit comparison (default: ``None``).
+        Target commit/ref when ``diff_target`` is ``COMMIT`` (default: ``None``).
+    diff_target : DiffTarget | None
+        Compare target: another commit, the working tree, or the index (default: ``None``).
     omit_deleted : bool
         If ``True``, omit deleted file contents from compare output. Default is ``False``
         for full-snapshot compare; ``changed_only`` mode typically sets this to ``True``.
     changed_only : bool
         If ``True``, compare mode emits only changed files (default: ``False`` — include
-        unchanged files from ``diff_b`` for full-codebase context).
+        unchanged files from the compare target for full-codebase context).
 
     """
 
@@ -82,6 +93,7 @@ class IngestionQuery(BaseModel):  # pylint: disable=too-many-instance-attributes
     s3_url: str | None = None
     diff_a: str | None = None
     diff_b: str | None = None
+    diff_target: DiffTarget | None = None
     omit_deleted: bool = Field(default=False)
     changed_only: bool = Field(default=False)
 

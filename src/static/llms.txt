@@ -190,6 +190,12 @@ gitingest https://github.com/user/repo --diff abc123 def456 -o -
 gitingest . --diff HEAD~1 HEAD -i "src/**/*.py" -o -
 gitingest https://github.com/user/repo/compare/abc123..def456 -o -
 
+# Local working tree / index (local repos only)
+gitingest . --diff HEAD -o -
+gitingest . --diff origin/main -o -
+gitingest . --staged -o -
+gitingest . --diff HEAD --staged -o -
+
 # Omit deleted file bodies from a full-snapshot compare
 gitingest https://github.com/user/repo --diff abc123 def456 --exclude-deleted -o -
 
@@ -207,7 +213,9 @@ gitingest https://github.com/user/repo --diff abc123 def456 --changed-only --inc
 - `-b` / `--branch`: Specify branch to analyze (defaults to repository's default branch)
 - `-t` / `--token`: GitHub personal access token for private repositories
 - `-o` / `--output`: Stream to STDOUT with `-` (default saves to `digest.txt`)
+- `--diff <ref>`: Diff `<ref>` against the working tree (local repos); full snapshot from disk
 - `--diff <commitA> <commitB>`: Full snapshot at `<commitB>` with changed files as full-context unified diffs (`git diff -U999999`)
+- `--staged` / `--cached`: Diff against the index (`git diff --cached`); optional `--diff <ref>` base (default `HEAD`); local repos only
 - `--exclude-deleted`: With `--diff`, omit deleted file contents (included by default in full-snapshot mode)
 - `--changed-only`: With `--diff`, emit only changed files; deleted bodies omitted by default
 - `--include-deleted`: With `--changed-only`, include deleted file contents

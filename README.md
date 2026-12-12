@@ -140,15 +140,23 @@ gitingest https://github.com/username/repo-with-submodules --include-submodules
 By default, files listed in `.gitignore` are skipped. Use `--include-gitignored` if you
 need those files in the digest.
 
-To compare two commits (or any refs), gitingest builds a **full snapshot at the second
-ref** and renders changed files as full-context unified diffs (so callers, schemas, and
+To compare commits (or any refs), gitingest builds a **full snapshot at the target**
+and renders changed files as full-context unified diffs (so callers, schemas, and
 other untouched context stay in the digest):
 
 ```bash
-# Local repository
+# Local repository — two commits
 gitingest . --diff HEAD~1 HEAD -o -
 
-# Remote repository
+# Local repository — against the working tree (unstaged + staged on tracked files)
+gitingest . --diff HEAD -o -
+gitingest . --diff origin/main -o -
+
+# Local repository — against the index / staging area
+gitingest . --staged -o -
+gitingest . --diff HEAD --staged -o -
+
+# Remote repository (commit-to-commit only; no working tree or index)
 gitingest https://github.com/user/repo --diff abc123 def456 -o -
 
 # Or via compare URL (also works with ... as used on GitHub)
@@ -163,6 +171,11 @@ gitingest . --diff HEAD~1 HEAD --exclude-deleted -o -
 # Include deleted bodies in a changed-only digest
 gitingest . --diff HEAD~1 HEAD --changed-only --include-deleted -o -
 ```
+
+With one `--diff` ref, gitingest mirrors `git diff <ref>` (working tree). With
+`--staged` / `--cached`, it mirrors `git diff --cached [<ref>]` (index). Those
+modes require a local repository. Two refs (or a remote `/compare/` URL) compare
+commits and read the full snapshot from the second commit's git tree.
 
 Deleted file bodies are included by default in full-snapshot compare (useful when reviewing
 refactors). Pass `--exclude-deleted` to omit them. `--changed-only` emits a minimal
