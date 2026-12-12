@@ -45,6 +45,7 @@ You can also replace `hub` with `ingest` in any GitHub URL to access the corresp
 
 - **Easy code context**: Get a text digest from a Git repository URL or a directory
 - **Smart Formatting**: Optimized output format for LLM prompts
+- **Commit comparison**: Compare two refs and emit full-context unified diffs for LLM review
 - **Statistics about**:
   - File and directory structure
   - Size of the extract
@@ -139,6 +140,24 @@ gitingest https://github.com/username/repo-with-submodules --include-submodules
 By default, files listed in `.gitignore` are skipped. Use `--include-gitignored` if you
 need those files in the digest.
 
+To compare two commits (or any refs) and produce full-context unified diffs instead of a
+full-repo dump:
+
+```bash
+# Local repository
+gitingest . --diff HEAD~1 HEAD -o -
+
+# Remote repository
+gitingest https://github.com/user/repo --diff abc123 def456 -o -
+
+# Or via compare URL (also works with ... as used on GitHub)
+gitingest https://github.com/user/repo/compare/abc123..def456 -o -
+```
+
+Deleted file bodies are omitted by default to save tokens. Pass `--include-deleted` if you
+need them. Existing include/exclude patterns, size limits, and gitignore rules still apply;
+unchanged files are skipped.
+
 By default, the digest is written to a text file (`digest.txt`) in your current working directory. You can customize the output in two ways:
 
 - Use `--output/-o <filename>` to write to a specific file.
@@ -178,6 +197,13 @@ summary, tree, content = ingest("https://github.com/username/private-repo")
 
 # Include repository submodules
 summary, tree, content = ingest("https://github.com/username/repo-with-submodules", include_submodules=True)
+
+# Compare two commits as full-context unified diffs
+summary, tree, content = ingest(
+    "https://github.com/username/repo",
+    diff=("abc123", "def456"),
+    # omit_deleted=True by default; set False to include deleted file bodies
+)
 ```
 
 By default, this won't write a file but can be enabled with the `output` argument.

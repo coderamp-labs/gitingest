@@ -184,6 +184,14 @@ gitingest https://github.com/user/repo -o my_analysis.txt
 
 # Ultra-concise example for small files only
 gitingest https://github.com/user/repo -i "*.py" -s 51200 -o -
+
+# Compare two commits/refs as full-context unified diffs (ideal for PR / regression review)
+gitingest https://github.com/user/repo --diff abc123 def456 -o -
+gitingest . --diff HEAD~1 HEAD -i "src/**/*.py" -o -
+gitingest https://github.com/user/repo/compare/abc123..def456 -o -
+
+# Include deleted file bodies in compare output (omitted by default to save tokens)
+gitingest https://github.com/user/repo --diff abc123 def456 --include-deleted -o -
 ```
 
 **Key Parameters for AI Agents**:
@@ -193,6 +201,8 @@ gitingest https://github.com/user/repo -i "*.py" -s 51200 -o -
 - `-b` / `--branch`: Specify branch to analyze (defaults to repository's default branch)
 - `-t` / `--token`: GitHub personal access token for private repositories
 - `-o` / `--output`: Stream to STDOUT with `-` (default saves to `digest.txt`)
+- `--diff <commitA> <commitB>`: Compare two refs; output full-context unified diffs (`git diff -U999999`) for changed files only
+- `--include-deleted`: With `--diff`, include deleted file contents (omitted by default)
 
 ### 4.2 Python Package (Best for Code Integration)
 ```python
@@ -229,6 +239,15 @@ def stream_process_repo(repo_url: str):
     # Process in chunks to manage memory
     for file_content in split_content(content):
         yield analyze_file(file_content)
+
+# Compare two commits for PR / regression review
+def review_commit_range(repo_url: str, base: str, head: str):
+    summary, tree, content = ingest(
+        repo_url,
+        diff=(base, head),
+        omit_deleted=True,  # skip deleted file bodies (default)
+    )
+    return summary, tree, content
 
 # Filtering with exclude patterns
 def analyze_without_deps(repo_url: str):
@@ -345,7 +364,7 @@ def ingest_with_token_rotation(repo_url: str, token_manager):
 
 | Use Case | Recommended Method | Example Implementation |
 |----------|-------------------|----------------------|
-| **Code Review Bot** | Python async | `await ingest_async(pr_repo)` → analyze changes |
+| **Code Review Bot** | Python/`--diff` | `ingest(repo, diff=(base, head))` or `gitingest repo --diff base head -o -` |
 | **Documentation Generator** | CLI with filtering | `gitingest repo -i "*.py" -i "*.md" -o -` |
 | **Vulnerability Scanner** | Python with error handling | Batch process multiple repos |
 | **Code Search Engine** | CLI → Vector DB | `gitingest repo -o - \| embed \| store` |
