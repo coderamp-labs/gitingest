@@ -372,3 +372,35 @@ def test_should_include_changed_file_uses_old_path(tmp_path: Path) -> None:
 
     outside = ChangedFile(status=DiffStatus.MODIFIED, path="docs/readme.md")
     assert _should_include_changed_file(outside, query) is False
+
+
+def test_ingest_diff_reads_unchanged_from_diff_b_not_workdir(tmp_path: Path) -> None:
+    """Full-snapshot mode must not leak dirty/untracked working-tree files."""
+    repo, commit_a, commit_b = _make_repo_with_history(tmp_path)
+    repo_dir = tmp_path / "repo"
+
+    # Dirty and untracked files that must not appear in the digest.
+    (repo_dir / "keep.txt").write_text("DIRTY WORKING TREE\n", encoding="utf-8")
+    (repo_dir / "untracked-leak.md").write_text("should not appear\n", encoding="utf-8")
+
+    # Check out an older commit so the worktree no longer matches diff_b.
+    repo.git.checkout(commit_a)
+
+    query = IngestionQuery(
+        local_path=repo_dir,
+        slug="repo",
+        id=uuid.uuid4(),
+        diff_a=commit_a,
+        diff_b=commit_b,
+        ignore_patterns={"*.log"},
+        omit_deleted=False,
+    )
+
+    _, tree, content = ingest_diff(query)
+
+    assert "untracked-leak.md" not in tree
+    assert "untracked-leak.md" not in content
+    assert "DIRTY WORKING TREE" not in content
+    assert "FILE: keep.txt" in content
+    assert "unchanged" in content
+    assert "+brand new" in content

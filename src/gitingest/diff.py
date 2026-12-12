@@ -9,11 +9,11 @@ from typing import TYPE_CHECKING
 
 import git
 
-from gitingest.ingestion import _process_node
+from gitingest.config import MAX_FILES, MAX_TOTAL_SIZE_BYTES
 from gitingest.output_formatter import _create_summary_prefix, _format_token_count
-from gitingest.schemas import FileSystemNode, FileSystemNodeType, FileSystemStats
+from gitingest.schemas import FileSystemNode, FileSystemNodeType
 from gitingest.schemas.filesystem import SEPARATOR
-from gitingest.utils.compat_func import readlink
+from gitingest.utils.file_utils import _decodes, _get_preferred_encodings
 from gitingest.utils.ingestion_utils import _should_exclude, _should_include
 from gitingest.utils.logging_config import get_logger
 
@@ -26,6 +26,7 @@ logger = get_logger(__name__)
 _FULL_CONTEXT_UNIFIED = "999999"
 _NAME_STATUS_PATH_COLS = 2
 _NAME_STATUS_RENAME_COLS = 3
+_BLOB_SAMPLE_BYTES = 1024
 
 
 class DiffStatus(str, Enum):
@@ -145,21 +146,34 @@ def _format_full_snapshot(
     diff_a: str,
     diff_b: str,
 ) -> tuple[str, str, str]:
-    """Ingest the ``diff_b`` worktree and embed diffs for changed paths."""
-    subpath = Path(query.subpath.strip("/")).as_posix()
-    path = query.local_path / subpath
-    if not path.exists():
-        msg = f"{query.slug} cannot be found"
-        raise ValueError(msg)
+    """Build a snapshot from ``diff_b``'s git tree and embed diffs for changed paths.
 
-    root_node = FileSystemNode(
-        name=path.name,
-        type=FileSystemNodeType.DIRECTORY,
-        path_str=str(path.relative_to(query.local_path)),
-        path=path,
-    )
-    stats = FileSystemStats()
-    _process_node(node=root_node, query=query, stats=stats)
+    Unchanged file contents are read via git (``ls-tree`` / blob lookup) so a dirty or
+    differently-checked-out working tree cannot leak into the digest.
+    """
+    tree_paths = _list_commit_paths(repo, diff_b, query.subpath)
+    included_paths: list[str] = []
+    total_size = 0
+
+    for rel_path in tree_paths:
+        if not _should_include_path(rel_path, query):
+            continue
+        size = _blob_size(repo, diff_b, rel_path)
+        if size is None:
+            continue
+        if size > query.max_file_size:
+            logger.debug(
+                "Skipping blob: exceeds max file size",
+                extra={"path": rel_path, "size": size, "max_file_size": query.max_file_size},
+            )
+            continue
+        if len(included_paths) >= MAX_FILES or total_size + size > MAX_TOTAL_SIZE_BYTES:
+            logger.warning("Stopping snapshot: file or total size limit reached")
+            break
+        included_paths.append(rel_path)
+        total_size += size
+
+    root_node = _build_tree_from_paths(included_paths, query)
 
     subpath = query.subpath.strip("/")
     for item in sorted(deleted_items, key=lambda entry: entry.path):
@@ -304,6 +318,94 @@ def _format_changed_only(
     return summary, tree, content
 
 
+def _list_commit_paths(repo: git.Repo, ref: str, subpath: str) -> list[str]:
+    """Return repo-relative file paths at ``ref`` via ``git ls-tree``."""
+    args = ["-r", "--name-only", ref]
+    cleaned = subpath.strip("/")
+    if cleaned and cleaned != ".":
+        args.extend(["--", cleaned])
+    try:
+        output = repo.git.ls_tree(*args)
+    except git.GitCommandError as exc:
+        logger.warning("Failed to list tree", extra={"ref": ref, "error": str(exc)})
+        return []
+    return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+def _strip_subpath_prefix(rel_path: str, subpath: str) -> str:
+    """Return ``rel_path`` relative to ``subpath`` when nested under it."""
+    cleaned = subpath.strip("/")
+    if not cleaned or cleaned == ".":
+        return rel_path
+    prefix = f"{cleaned}/"
+    if rel_path.startswith(prefix):
+        return rel_path[len(prefix) :]
+    return rel_path
+
+
+def _build_tree_from_paths(paths: list[str], query: IngestionQuery) -> FileSystemNode:
+    """Build a ``FileSystemNode`` directory tree from repo-relative paths."""
+    subpath = query.subpath.strip("/")
+    root_name = Path(subpath).name if subpath and subpath != "." else query.slug
+    root_path_str = subpath if subpath and subpath != "." else ""
+    root = FileSystemNode(
+        name=root_name,
+        type=FileSystemNodeType.DIRECTORY,
+        path_str=root_path_str or query.slug,
+        path=query.local_path / root_path_str if root_path_str else query.local_path,
+    )
+
+    dir_nodes: dict[str, FileSystemNode] = {"": root}
+
+    for rel_path in sorted(paths):
+        nested = _strip_subpath_prefix(rel_path, subpath)
+        parts = PurePosixPath(nested).parts
+        if not parts:
+            continue
+        parent_key = ""
+        for depth, part in enumerate(parts[:-1]):
+            child_key = "/".join(parts[: depth + 1])
+            full_dir_path = f"{root_path_str}/{child_key}" if root_path_str else child_key
+            if child_key not in dir_nodes:
+                parent = dir_nodes[parent_key]
+                child = FileSystemNode(
+                    name=part,
+                    type=FileSystemNodeType.DIRECTORY,
+                    path_str=full_dir_path,
+                    path=query.local_path / full_dir_path,
+                    depth=depth + 1,
+                )
+                parent.children.append(child)
+                dir_nodes[child_key] = child
+            parent_key = child_key
+
+        parent = dir_nodes[parent_key]
+        parent.children.append(
+            FileSystemNode(
+                name=parts[-1],
+                type=FileSystemNodeType.FILE,
+                path_str=rel_path,
+                path=query.local_path / rel_path,
+                file_count=1,
+                depth=len(parts),
+            ),
+        )
+
+    def _recount(node: FileSystemNode) -> int:
+        if node.type != FileSystemNodeType.DIRECTORY:
+            return 1
+        total = sum(_recount(child) for child in node.children)
+        node.file_count = total
+        node.dir_count = sum(
+            1 + child.dir_count for child in node.children if child.type == FileSystemNodeType.DIRECTORY
+        )
+        node.sort_children()
+        return total
+
+    _recount(root)
+    return root
+
+
 def _create_compare_tree(
     query: IngestionQuery,
     *,
@@ -320,8 +422,6 @@ def _create_compare_tree(
     display_name = node.name
     if node.type == FileSystemNodeType.DIRECTORY:
         display_name += "/"
-    elif node.type == FileSystemNodeType.SYMLINK:
-        display_name += " -> " + readlink(node.path).name
     else:
         rel = str(node.path_str).replace("\\", "/")
         changed = changed_by_path.get(rel)
@@ -353,7 +453,7 @@ def _gather_compare_contents(
     diff_a: str,
     diff_b: str,
 ) -> str:
-    """Gather plain contents for unchanged files and diffs for changed ones."""
+    """Gather blob contents from ``diff_b`` for unchanged files and diffs for changed ones."""
     if node.type == FileSystemNodeType.DIRECTORY:
         return "\n".join(
             _gather_compare_contents(
@@ -368,9 +468,6 @@ def _gather_compare_contents(
             for child in node.children
         )
 
-    if node.type == FileSystemNodeType.SYMLINK:
-        return node.content_string
-
     rel = str(node.path_str).replace("\\", "/")
     changed = changed_by_path.get(rel)
     if changed:
@@ -382,7 +479,65 @@ def _gather_compare_contents(
             diff_a=diff_a,
             diff_b=diff_b,
         )
-    return node.content_string
+    return _format_unchanged_blob(repo, diff_b, rel)
+
+
+def _format_unchanged_blob(repo: git.Repo, ref: str, rel_path: str) -> str:
+    """Format an unchanged file by reading its blob at ``ref``."""
+    body = _read_blob_text(repo, ref, rel_path)
+    return "\n".join(
+        [
+            SEPARATOR,
+            f"FILE: {rel_path}",
+            SEPARATOR,
+            body,
+            "",
+        ],
+    )
+
+
+def _read_blob_text(repo: git.Repo, ref: str, rel_path: str) -> str:
+    """Return decoded blob text at ``ref:rel_path``, or a placeholder on failure."""
+    data = _read_blob_bytes(repo, ref, rel_path)
+    if data is None:
+        return "Error reading file"
+    if data == b"":
+        return "[Empty file]"
+    sample = data[:_BLOB_SAMPLE_BYTES]
+    if b"\0" in sample or not _decodes(sample, "utf-8"):
+        return "[Binary file]"
+
+    encoding = next(
+        (enc for enc in _get_preferred_encodings() if _decodes(sample, encoding=enc)),
+        None,
+    )
+    if encoding is None:
+        return "Error: Unable to decode file with available encodings"
+    try:
+        return data.decode(encoding)
+    except UnicodeDecodeError as exc:
+        return f"Error reading file with {encoding!r}: {exc}"
+
+
+def _read_blob_bytes(repo: git.Repo, ref: str, rel_path: str) -> bytes | None:
+    """Return raw blob bytes at ``ref:rel_path``, or ``None`` if missing."""
+    try:
+        result = repo.git.cat_file("-p", f"{ref}:{rel_path}", stdout_as_string=False)
+    except git.GitCommandError:
+        return None
+    if isinstance(result, bytes):
+        return result
+    if isinstance(result, str):
+        return result.encode("utf-8", errors="surrogateescape")
+    return None
+
+
+def _blob_size(repo: git.Repo, ref: str, rel_path: str) -> int | None:
+    """Return blob size in bytes, or ``None`` if the path cannot be resolved."""
+    try:
+        return int(repo.git.cat_file("-s", f"{ref}:{rel_path}").strip())
+    except (git.GitCommandError, ValueError):
+        return None
 
 
 def _list_changed_files(repo: git.Repo, diff_a: str, diff_b: str) -> tuple[list[ChangedFile], set[str]]:
