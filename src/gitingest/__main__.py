@@ -29,6 +29,8 @@ class _CLIArgs(TypedDict):
     include_submodules: bool
     token: str | None
     output: str | None
+    diff: tuple[str, str] | None
+    include_deleted: bool
 
 
 @click.command()
@@ -76,6 +78,19 @@ class _CLIArgs(TypedDict):
     default=None,
     help="Output file path (default: digest.txt in current directory). Use '-' for stdout.",
 )
+@click.option(
+    "--diff",
+    nargs=2,
+    type=str,
+    default=None,
+    help="Compare two commits/refs and output full-context unified diffs: --diff <commitA> <commitB>",
+)
+@click.option(
+    "--include-deleted",
+    is_flag=True,
+    default=False,
+    help="Include deleted file contents in --diff / compare output (omitted by default to save tokens).",
+)
 def main(**cli_kwargs: Unpack[_CLIArgs]) -> None:
     """Run the CLI entry point to analyze a repo / directory and dump its contents.
 
@@ -110,6 +125,10 @@ def main(**cli_kwargs: Unpack[_CLIArgs]) -> None:
     Include submodules:
         $ gitingest https://github.com/user/repo --include-submodules
 
+    Compare two commits (full-context unified diffs):
+        $ gitingest https://github.com/user/repo --diff abc123 def456
+        $ gitingest . --diff HEAD~1 HEAD
+
     """
     asyncio.run(_async_main(**cli_kwargs))
 
@@ -125,6 +144,8 @@ async def _async_main(
     include_submodules: bool = False,
     token: str | None = None,
     output: str | None = None,
+    diff: tuple[str, str] | None = None,
+    include_deleted: bool = False,
 ) -> None:
     """Analyze a directory or repository and create a text dump of its contents.
 
@@ -154,6 +175,10 @@ async def _async_main(
     output : str | None
         The path where the output file will be written (default: ``digest.txt`` in current directory).
         Use ``"-"`` to write to ``stdout``.
+    diff : tuple[str, str] | None
+        Optional ``(commit_a, commit_b)`` pair for full-context unified diff output.
+    include_deleted : bool
+        If ``True``, include deleted file contents in compare output (default: ``False``).
 
     Raises
     ------
@@ -183,6 +208,8 @@ async def _async_main(
             include_submodules=include_submodules,
             token=token,
             output=output_target,
+            diff=diff,
+            omit_deleted=not include_deleted,
         )
     except Exception as exc:
         # Convert any exception into Click.Abort so that exit status is non-zero

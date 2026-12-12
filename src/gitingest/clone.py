@@ -82,9 +82,15 @@ async def clone_repo(config: CloneConfig, *, token: str | None = None) -> None:
         msg = "Repository not found. Make sure it is public or that you have provided a valid token."
         raise ValueError(msg)
 
+    compare_mode = bool(config.diff_a and config.diff_b)
+
     logger.debug("Resolving commit reference")
-    commit = await resolve_commit(config, token=token)
-    logger.debug("Resolved commit", extra={"commit": commit})
+    if compare_mode:
+        # Prefer the target side of the comparison as the working-tree commit.
+        commit = config.diff_b or await resolve_commit(config, token=token)
+    else:
+        commit = await resolve_commit(config, token=token)
+    logger.debug("Resolved commit", extra={"commit": commit, "compare_mode": compare_mode})
 
     # Clone the repository using GitPython with proper authentication
     logger.info("Executing git clone operation", extra={"url": "<redacted>", "local_path": local_path})
@@ -96,10 +102,11 @@ async def clone_repo(config: CloneConfig, *, token: str | None = None) -> None:
         }
 
         with git_auth_context(url, token) as (git_cmd, auth_url):
-            if partial_clone:
-                # For partial clones, use git.Git() with filter and sparse options
-                cmd_args = ["--single-branch", "--no-checkout", "--depth=1"]
-                cmd_args.extend(["--filter=blob:none", "--sparse"])
+            if compare_mode or partial_clone:
+                # Compare mode and sparse clones benefit from blob filtering for speed.
+                cmd_args = ["--single-branch", "--no-checkout", "--depth=1", "--filter=blob:none"]
+                if partial_clone:
+                    cmd_args.append("--sparse")
                 cmd_args.extend([auth_url, local_path])
                 git_cmd.clone(*cmd_args)
             elif token and is_github_host(url):
@@ -158,11 +165,28 @@ async def _perform_post_clone_operations(
     try:
         repo = create_git_repo(local_path, url, token)
 
-        # Ensure the commit is locally available
-        logger.debug("Fetching specific commit", extra={"commit": commit})
-        repo.git.fetch("--depth=1", "origin", commit)
+        if config.diff_a and config.diff_b:
+            # Fetch both sides of the comparison so git diff can run locally.
+            logger.debug(
+                "Fetching compare commits",
+                extra={"diff_a": config.diff_a, "diff_b": config.diff_b},
+            )
+            # Depth 1 is enough for `git diff A B`, which only needs the two trees.
+            # This clone has no history between the refs, so merge-base (`A...B`)
+            # cannot be computed locally.
+            repo.git.fetch("--depth=1", "origin", config.diff_a, config.diff_b)
+            # Resolve refs to full SHAs for stable diff output / caching.
+            resolved_a = repo.git.rev_parse(config.diff_a)
+            resolved_b = repo.git.rev_parse(config.diff_b)
+            config.diff_a = resolved_a
+            config.diff_b = resolved_b
+            commit = resolved_b
+        else:
+            # Ensure the commit is locally available
+            logger.debug("Fetching specific commit", extra={"commit": commit})
+            repo.git.fetch("--depth=1", "origin", commit)
 
-        # Write the work-tree at that commit
+        # Write the work-tree at that commit (target side for compare mode)
         logger.info("Checking out commit", extra={"commit": commit})
         repo.git.checkout(commit)
 

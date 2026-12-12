@@ -50,6 +50,12 @@ class IngestionQuery(BaseModel):  # pylint: disable=too-many-instance-attributes
         Whether to include all Git submodules within the repository. (default: ``False``)
     s3_url : str | None
         The S3 URL where the digest is stored if S3 is enabled.
+    diff_a : str | None
+        Base commit/ref for a two-commit comparison (default: ``None``).
+    diff_b : str | None
+        Target commit/ref for a two-commit comparison (default: ``None``).
+    omit_deleted : bool
+        If ``True``, omit deleted file contents from compare output (default: ``True``).
 
     """
 
@@ -70,6 +76,9 @@ class IngestionQuery(BaseModel):  # pylint: disable=too-many-instance-attributes
     include_patterns: set[str] | None = None
     include_submodules: bool = Field(default=False)
     s3_url: str | None = None
+    diff_a: str | None = None
+    diff_b: str | None = None
+    omit_deleted: bool = Field(default=True)
 
     def extract_clone_config(self) -> CloneConfig:
         """Extract the relevant fields for the CloneConfig object.
@@ -98,4 +107,6 @@ class IngestionQuery(BaseModel):  # pylint: disable=too-many-instance-attributes
             subpath=self.subpath,
             blob=self.type == "blob",
             include_submodules=self.include_submodules,
+            diff_a=self.diff_a,
+            diff_b=self.diff_b,
         )

@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 from gitingest.clone import clone_repo
 from gitingest.config import MAX_FILE_SIZE
+from gitingest.diff import ingest_diff
 from gitingest.ingestion import ingest_query
 from gitingest.query_parser import parse_local_dir_path, parse_remote_repo
 from gitingest.utils.auth import resolve_token
@@ -44,6 +45,8 @@ async def ingest_async(
     include_submodules: bool = False,
     token: str | None = None,
     output: str | None = None,
+    diff: tuple[str, str] | None = None,
+    omit_deleted: bool = True,
 ) -> tuple[str, str, str]:
     """Ingest a source and process its contents.
 
@@ -76,6 +79,11 @@ async def ingest_async(
         File path where the summary and content should be written.
         If ``"-"`` (dash), the results are written to ``stdout``.
         If ``None``, the results are not written to a file.
+    diff : tuple[str, str] | None
+        Optional pair of commits/refs ``(commit_a, commit_b)`` to compare as full-context unified diffs.
+        Overrides a ``/compare/`` range found in a remote URL when both are provided.
+    omit_deleted : bool
+        If ``True`` (default), omit deleted file contents from compare output to save tokens.
 
     Returns
     -------
@@ -110,6 +118,12 @@ async def ingest_async(
         exclude_patterns=exclude_patterns,
         include_patterns=include_patterns,
     )
+    query.omit_deleted = omit_deleted
+
+    if diff:
+        query.diff_a, query.diff_b = diff
+        query.type = "compare"
+        query.commit = diff[1]
 
     if query.url:
         _override_branch_and_tag(query, branch=branch, tag=tag)
@@ -124,6 +138,7 @@ async def ingest_async(
             "include_gitignored": include_gitignored,
             "has_include_patterns": bool(query.include_patterns),
             "has_exclude_patterns": bool(query.ignore_patterns),
+            "compare_mode": bool(query.diff_a and query.diff_b),
         },
     )
 
@@ -138,7 +153,10 @@ async def ingest_async(
             _apply_gitignores(query)
 
         logger.info("Processing files and generating output")
-        summary, tree, content = ingest_query(query)
+        if query.diff_a and query.diff_b:
+            summary, tree, content = ingest_diff(query)
+        else:
+            summary, tree, content = ingest_query(query)
 
         if output:
             logger.debug("Writing output to file", extra={"output_path": output})
@@ -160,6 +178,8 @@ def ingest(
     include_submodules: bool = False,
     token: str | None = None,
     output: str | None = None,
+    diff: tuple[str, str] | None = None,
+    omit_deleted: bool = True,
 ) -> tuple[str, str, str]:
     """Provide a synchronous wrapper around ``ingest_async``.
 
@@ -192,6 +212,10 @@ def ingest(
         File path where the summary and content should be written.
         If ``"-"`` (dash), the results are written to ``stdout``.
         If ``None``, the results are not written to a file.
+    diff : tuple[str, str] | None
+        Optional pair of commits/refs ``(commit_a, commit_b)`` to compare as full-context unified diffs.
+    omit_deleted : bool
+        If ``True`` (default), omit deleted file contents from compare output to save tokens.
 
     Returns
     -------
@@ -218,6 +242,8 @@ def ingest(
             include_submodules=include_submodules,
             token=token,
             output=output,
+            diff=diff,
+            omit_deleted=omit_deleted,
         ),
     )
 
@@ -296,6 +322,11 @@ async def _clone_repo_if_remote(query: IngestionQuery, *, token: str | None) -> 
     if query.url:
         clone_config = query.extract_clone_config()
         await clone_repo(clone_config, token=token)
+        # Clone may resolve compare refs to full SHAs; keep the query in sync.
+        if clone_config.diff_a and clone_config.diff_b:
+            query.diff_a = clone_config.diff_a
+            query.diff_b = clone_config.diff_b
+            query.commit = f"{clone_config.diff_a}..{clone_config.diff_b}"
         try:
             yield
         finally:

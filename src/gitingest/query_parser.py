@@ -16,6 +16,7 @@ from gitingest.utils.query_parser_utils import (
     _get_user_and_repo_from_path,
     _is_valid_git_commit_hash,
     _normalise_source,
+    parse_compare_range,
 )
 
 # Initialize logger for this module
@@ -41,6 +42,11 @@ async def parse_remote_repo(source: str, token: str | None = None) -> IngestionQ
     -------
     IngestionQuery
         A dictionary containing the parsed details of the repository.
+
+    Raises
+    ------
+    ValueError
+        If the source URL/path kind is invalid or a compare range is malformed.
 
     """
     parsed_url = await _normalise_source(source, token=token)
@@ -75,6 +81,18 @@ async def parse_remote_repo(source: str, token: str | None = None) -> IngestionQ
     if query.type in {PathKind.ISSUES, PathKind.PULL}:
         msg = f"Warning: Issues and pull requests are not yet supported: {url}. Returning repository root."
         return await _fallback_to_root(query, token=token, warn_msg=msg)
+
+    # Two-commit comparison: /compare/<commitA>..<commitB>
+    if query.type == PathKind.COMPARE:
+        if not path_parts:
+            msg = f"Compare URL is missing a commit range: {url}. Expected /compare/<commitA>..<commitB>."
+            raise ValueError(msg)
+        diff_a, diff_b = parse_compare_range("/".join(path_parts))
+        query.diff_a = diff_a
+        query.diff_b = diff_b
+        # Prefer the target commit for clone/cache identity; both are fetched during clone.
+        query.commit = diff_b
+        return query
 
     # If no extra path parts, just return
     if not path_parts:
