@@ -805,6 +805,17 @@ def _format_changed_file(
             ],
         )
 
+    # Identical renames/copies produce no content hunks; still show the file at its new
+    # path with an explicit rename/copy note so the digest is usable without the tree alone.
+    if (
+        item.old_path
+        and item.status in {DiffStatus.RENAMED, DiffStatus.COPIED}
+        and not _diff_has_content_hunks(
+            diff_text,
+        )
+    ):
+        return _format_rename_unchanged_body(repo, query, item)
+
     if not diff_text.strip():
         return ""
 
@@ -814,6 +825,33 @@ def _format_changed_file(
             f"{label} FILE: {header_path}",
             SEPARATOR,
             diff_text.rstrip(),
+            "",
+        ],
+    )
+
+
+def _diff_has_content_hunks(diff_text: str) -> bool:
+    """Return ``True`` if a unified diff contains at least one added/removed content line."""
+    return any(line.startswith(("+", "-")) and not line.startswith(("+++", "---")) for line in diff_text.splitlines())
+
+
+def _format_rename_unchanged_body(repo: git.Repo, query: IngestionQuery, item: ChangedFile) -> str:
+    """Show a renamed/copied file's new-path body when contents did not change."""
+    label = _status_label(item.status)
+    old_path = item.old_path or item.path
+    if item.status == DiffStatus.COPIED:
+        note = f"Copied from {old_path} (contents unchanged)."
+    else:
+        note = f"Renamed from {old_path} (contents unchanged)."
+    body = _read_target_text(repo, query, item.path)
+    return "\n".join(
+        [
+            SEPARATOR,
+            f"{label} FILE: {item.path}",
+            SEPARATOR,
+            note,
+            "",
+            body,
             "",
         ],
     )

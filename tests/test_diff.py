@@ -355,8 +355,49 @@ def test_ingest_diff_subpath_includes_renames_out(tmp_path: Path) -> None:
 
     _, tree, content = ingest_diff(query)
 
-    assert "[RENAMED]" in tree or "src/foo.py" in tree
-    assert "src/foo.py" in content or "archive/foo.py" in content
+    assert "[RENAMED]" in tree
+    assert "src/foo.py" in tree
+    assert "[RENAMED] FILE: archive/foo.py" in content
+    assert "Renamed from src/foo.py (contents unchanged)." in content
+    assert "print(1)" in content
+
+
+def test_ingest_diff_rename_with_edits_keeps_unified_diff(tmp_path: Path) -> None:
+    """A rename that also changes contents still emits a full-context unified diff."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    repo = git.Repo.init(repo_dir)
+    repo.git.config("user.email", "test@example.com")
+    repo.git.config("user.name", "Test User")
+
+    (repo_dir / "old_name.txt").write_text("line one\n", encoding="utf-8")
+    repo.index.add(["old_name.txt"])
+    commit_a = repo.index.commit("initial").hexsha
+
+    (repo_dir / "old_name.txt").write_text("line one\nline two\n", encoding="utf-8")
+    (repo_dir / "old_name.txt").rename(repo_dir / "new_name.txt")
+    repo.index.remove(["old_name.txt"])
+    repo.index.add(["new_name.txt"])
+    commit_b = repo.index.commit("rename and edit").hexsha
+
+    query = IngestionQuery(
+        local_path=repo_dir,
+        slug="repo",
+        id=uuid.uuid4(),
+        diff_a=commit_a,
+        diff_b=commit_b,
+        changed_only=True,
+        omit_deleted=False,
+        diff_target=DiffTarget.COMMIT,
+    )
+
+    _, tree, content = ingest_diff(query)
+
+    assert "[RENAMED]" in tree
+    assert "old_name.txt → new_name.txt" in tree or "new_name.txt" in tree
+    assert "[RENAMED] FILE: old_name.txt → new_name.txt" in content
+    assert "+line two" in content
+    assert "Renamed from" not in content
 
 
 def test_should_include_changed_file_uses_old_path(tmp_path: Path) -> None:
