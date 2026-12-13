@@ -36,22 +36,26 @@ class _CLIArgs(TypedDict):
     changed_only: bool
 
 
-def _coalesce_diff_args(args: list[str]) -> list[str]:
-    """Rewrite ``--diff A B`` into ``--diff A --diff B`` for Click ``multiple=True``.
+_DIFF_OPTION_FLAGS = frozenset({"-d", "--diff"})
 
-    A single value that already contains ``..`` / ``...`` is left as one ``--diff``
+
+def _coalesce_diff_args(args: list[str]) -> list[str]:
+    """Rewrite ``--diff A B`` / ``-d A B`` into repeated flags for Click ``multiple=True``.
+
+    A single value that already contains ``..`` / ``...`` is left as one flag
     so ``--diff a..b .`` keeps ``.`` as the source argument.
     """
     out: list[str] = []
     index = 0
     while index < len(args):
-        if args[index] == "--diff" and index + 1 < len(args):
+        flag = args[index]
+        if flag in _DIFF_OPTION_FLAGS and index + 1 < len(args):
             first = args[index + 1]
-            out.append("--diff")
+            out.append(flag)
             out.append(first)
             index += 2
             if index < len(args) and not args[index].startswith("-") and ".." not in first:
-                out.append("--diff")
+                out.append(flag)
                 out.append(args[index])
                 index += 1
             continue
@@ -61,10 +65,10 @@ def _coalesce_diff_args(args: list[str]) -> list[str]:
 
 
 class _DiffAwareCommand(click.Command):
-    """Click command that accepts ``--diff`` with one or two adjacent arguments."""
+    """Click command that accepts ``--diff`` / ``-d`` with one or two adjacent arguments."""
 
     def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
-        """Coalesce space-separated ``--diff`` refs before normal parsing."""
+        """Coalesce space-separated ``--diff`` / ``-d`` refs before normal parsing."""
         return super().parse_args(ctx, _coalesce_diff_args(args))
 
 
@@ -115,13 +119,14 @@ class _DiffAwareCommand(click.Command):
 )
 @click.option(
     "--diff",
+    "-d",
     multiple=True,
     type=str,
     help=(
         "Compare refs. One REF diffs against the working tree; two REFs compare commits "
         "(full snapshot at the second with full-context unified diffs). "
         "Also accepts A..B as a single value. Examples: --diff origin/main   "
-        "--diff HEAD~1 HEAD   --diff abc123..def456"
+        "--diff HEAD~1 HEAD   -d abc123..def456"
     ),
 )
 @click.option(

@@ -145,8 +145,8 @@ and renders changed files as full-context unified diffs (so callers, schemas, an
 other untouched context stay in the digest):
 
 ```bash
-# Local repository — two commits
-gitingest . --diff HEAD~1 HEAD -o -
+# Local repository — two commits (`-d` is short for `--diff`)
+gitingest . -d HEAD~1 HEAD -o -
 
 # Local repository — against the working tree (unstaged + staged on tracked files)
 gitingest . --diff HEAD -o -

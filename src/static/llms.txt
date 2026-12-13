@@ -213,8 +213,8 @@ gitingest https://github.com/user/repo --diff abc123 def456 --changed-only --inc
 - `-b` / `--branch`: Specify branch to analyze (defaults to repository's default branch)
 - `-t` / `--token`: GitHub personal access token for private repositories
 - `-o` / `--output`: Stream to STDOUT with `-` (default saves to `digest.txt`)
-- `--diff <ref>`: Diff `<ref>` against the working tree (local repos); full snapshot from disk
-- `--diff <commitA> <commitB>`: Full snapshot at `<commitB>` with changed files as full-context unified diffs (`git diff -U999999`)
+- `-d` / `--diff <ref>`: Diff `<ref>` against the working tree (local repos); full snapshot from disk
+- `-d` / `--diff <commitA> <commitB>`: Full snapshot at `<commitB>` with changed files as full-context unified diffs (`git diff -U999999`)
 - `--staged` / `--cached`: Diff against the index (`git diff --cached`); optional `--diff <ref>` base (default `HEAD`); local repos only
 - `--exclude-deleted`: With `--diff`, omit deleted file contents (included by default in full-snapshot mode)
 - `--changed-only`: With `--diff`, emit only changed files; deleted bodies omitted by default

@@ -574,7 +574,9 @@ def test_configure_compare_rejects_staged_for_remote_url(tmp_path: Path) -> None
 
 
 def test_coalesce_diff_args() -> None:
-    """CLI coalesces ``--diff A B`` into two ``--diff`` values."""
+    """CLI coalesces ``--diff A B`` / ``-d A B`` into two flag values."""
     assert _coalesce_diff_args([".", "--diff", "a", "b"]) == [".", "--diff", "a", "--diff", "b"]
+    assert _coalesce_diff_args([".", "-d", "a", "b"]) == [".", "-d", "a", "-d", "b"]
     assert _coalesce_diff_args([".", "--diff", "a", "--staged"]) == [".", "--diff", "a", "--staged"]
     assert _coalesce_diff_args(["--diff", "a..b", "."]) == ["--diff", "a..b", "."]
+    assert _coalesce_diff_args(["-d", "a..b", "."]) == ["-d", "a..b", "."]
