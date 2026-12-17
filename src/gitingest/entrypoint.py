@@ -122,7 +122,6 @@ async def ingest_async(
         logger.info("Parsing remote repository", extra={"source": source})
         query = await parse_remote_repo(source, token=token)
         query.include_submodules = include_submodules
-        _override_branch_and_tag(query, branch=branch, tag=tag)
 
     else:
         # Local path scenario
