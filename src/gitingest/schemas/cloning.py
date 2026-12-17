@@ -29,6 +29,10 @@ class CloneConfig(BaseModel):  # pylint: disable=too-many-instance-attributes
         Whether the repository is a blob (default: ``False``).
     include_submodules : bool
         Whether to clone submodules (default: ``False``).
+    diff_a : str | None
+        Base commit/ref for a two-commit comparison (default: ``None``).
+    diff_b : str | None
+        Target commit/ref for a two-commit comparison (default: ``None``).
 
     """
 
@@ -40,3 +44,5 @@ class CloneConfig(BaseModel):  # pylint: disable=too-many-instance-attributes
     subpath: str = Field(default="/")
     blob: bool = Field(default=False)
     include_submodules: bool = Field(default=False)
+    diff_a: str | None = None
+    diff_b: str | None = None

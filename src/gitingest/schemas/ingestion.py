@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from enum import Enum
 from pathlib import Path  # noqa: TC003 (typing-only-standard-library-import) needed for type checking (pydantic)
 from uuid import UUID  # noqa: TC003 (typing-only-standard-library-import) needed for type checking (pydantic)
 
@@ -9,6 +10,14 @@ from pydantic import BaseModel, Field
 
 from gitingest.config import MAX_FILE_SIZE
 from gitingest.schemas.cloning import CloneConfig
+
+
+class DiffTarget(str, Enum):
+    """Right-hand side of a compare: another commit, the working tree, or the index."""
+
+    COMMIT = "commit"
+    WORKTREE = "worktree"
+    INDEX = "index"
 
 
 class IngestionQuery(BaseModel):  # pylint: disable=too-many-instance-attributes
@@ -50,6 +59,24 @@ class IngestionQuery(BaseModel):  # pylint: disable=too-many-instance-attributes
         Whether to include all Git submodules within the repository. (default: ``False``)
     s3_url : str | None
         The S3 URL where the digest is stored if S3 is enabled.
+    diff_a : str | None
+        Base commit/ref for comparison (default: ``None``).
+    diff_b : str | None
+        Target commit/ref when ``diff_target`` is ``COMMIT`` (default: ``None``).
+    diff_target : DiffTarget | None
+        Compare target: another commit, the working tree, or the index (default: ``None``).
+    omit_deleted : bool
+        If ``True``, omit deleted file contents from compare output. Default is ``False``
+        for full-snapshot compare; ``changed_only`` mode typically sets this to ``True``.
+    changed_only : bool
+        If ``True``, compare mode emits only changed files (default: ``False`` — include
+        unchanged files from the compare target for full-codebase context).
+    include_commits : bool
+        If ``True``, append ``git log --oneline`` for ``diff_a..diff_b`` at the end of a
+        two-commit compare digest (default: ``False``).
+    invocation : str | None
+        The gitingest command line that produced this digest, when the CLI knows it
+        (default: ``None``).
 
     """
 
@@ -70,6 +97,13 @@ class IngestionQuery(BaseModel):  # pylint: disable=too-many-instance-attributes
     include_patterns: set[str] | None = None
     include_submodules: bool = Field(default=False)
     s3_url: str | None = None
+    diff_a: str | None = None
+    diff_b: str | None = None
+    diff_target: DiffTarget | None = None
+    omit_deleted: bool = Field(default=False)
+    changed_only: bool = Field(default=False)
+    include_commits: bool = Field(default=False)
+    invocation: str | None = None
 
     def extract_clone_config(self) -> CloneConfig:
         """Extract the relevant fields for the CloneConfig object.
@@ -98,4 +132,6 @@ class IngestionQuery(BaseModel):  # pylint: disable=too-many-instance-attributes
             subpath=self.subpath,
             blob=self.type == "blob",
             include_submodules=self.include_submodules,
+            diff_a=self.diff_a,
+            diff_b=self.diff_b,
         )

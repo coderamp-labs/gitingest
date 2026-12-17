@@ -2,6 +2,13 @@
 
 from gitingest.schemas.cloning import CloneConfig
 from gitingest.schemas.filesystem import FileSystemNode, FileSystemNodeType, FileSystemStats
-from gitingest.schemas.ingestion import IngestionQuery
+from gitingest.schemas.ingestion import DiffTarget, IngestionQuery
 
-__all__ = ["CloneConfig", "FileSystemNode", "FileSystemNodeType", "FileSystemStats", "IngestionQuery"]
+__all__ = [
+    "CloneConfig",
+    "DiffTarget",
+    "FileSystemNode",
+    "FileSystemNodeType",
+    "FileSystemStats",
+    "IngestionQuery",
+]
