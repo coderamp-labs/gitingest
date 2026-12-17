@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 from gitingest.clone import clone_repo
 from gitingest.config import MAX_FILE_SIZE
-from gitingest.diff import ingest_diff
+from gitingest.diff import _require_commit_range_for_include_commits, ingest_diff
 from gitingest.ingestion import ingest_query
 from gitingest.query_parser import parse_local_dir_path, parse_remote_repo
 from gitingest.schemas import DiffTarget
@@ -50,6 +50,8 @@ async def ingest_async(
     staged: bool = False,
     omit_deleted: bool | None = None,
     changed_only: bool = False,
+    include_commits: bool = False,
+    invocation: str | None = None,
 ) -> tuple[str, str, str]:
     """Ingest a source and process its contents.
 
@@ -93,6 +95,11 @@ async def ingest_async(
         deleted bodies are included for full-snapshot compare and omitted for ``changed_only``.
     changed_only : bool
         If ``True``, compare mode emits only changed files (default: ``False``).
+    include_commits : bool
+        If ``True``, append ``git log --oneline`` for ``A..B`` at the end of a two-commit
+        compare digest (default: ``False``). Raises ``ValueError`` for any other ingest.
+    invocation : str | None
+        The gitingest command line to record at the top of the digest (default: ``None``).
 
     Returns
     -------
@@ -128,10 +135,13 @@ async def ingest_async(
         include_patterns=include_patterns,
     )
     query.changed_only = changed_only
+    query.include_commits = include_commits
+    query.invocation = invocation
     # Full snapshot includes deleted bodies; changed-only omits them unless overridden.
     query.omit_deleted = changed_only if omit_deleted is None else omit_deleted
 
     _configure_compare(query, diff=diff, staged=staged)
+    _require_commit_range_for_include_commits(query)
 
     if query.url:
         _override_branch_and_tag(query, branch=branch, tag=tag)
@@ -190,6 +200,8 @@ def ingest(
     staged: bool = False,
     omit_deleted: bool | None = None,
     changed_only: bool = False,
+    include_commits: bool = False,
+    invocation: str | None = None,
 ) -> tuple[str, str, str]:
     """Provide a synchronous wrapper around ``ingest_async``.
 
@@ -232,6 +244,11 @@ def ingest(
         deleted bodies are included for full-snapshot compare and omitted for ``changed_only``.
     changed_only : bool
         If ``True``, compare mode emits only changed files (default: ``False``).
+    include_commits : bool
+        If ``True``, append ``git log --oneline`` for ``A..B`` at the end of a two-commit
+        compare digest (default: ``False``).
+    invocation : str | None
+        The gitingest command line to record at the top of the digest (default: ``None``).
 
     Returns
     -------
@@ -262,6 +279,8 @@ def ingest(
             staged=staged,
             omit_deleted=omit_deleted,
             changed_only=changed_only,
+            include_commits=include_commits,
+            invocation=invocation,
         ),
     )
 

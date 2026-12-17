@@ -71,6 +71,12 @@ class IngestionQuery(BaseModel):  # pylint: disable=too-many-instance-attributes
     changed_only : bool
         If ``True``, compare mode emits only changed files (default: ``False`` — include
         unchanged files from the compare target for full-codebase context).
+    include_commits : bool
+        If ``True``, append ``git log --oneline`` for ``diff_a..diff_b`` at the end of a
+        two-commit compare digest (default: ``False``).
+    invocation : str | None
+        The gitingest command line that produced this digest, when the CLI knows it
+        (default: ``None``).
 
     """
 
@@ -96,6 +102,8 @@ class IngestionQuery(BaseModel):  # pylint: disable=too-many-instance-attributes
     diff_target: DiffTarget | None = None
     omit_deleted: bool = Field(default=False)
     changed_only: bool = Field(default=False)
+    include_commits: bool = Field(default=False)
+    invocation: str | None = None
 
     def extract_clone_config(self) -> CloneConfig:
         """Extract the relevant fields for the CloneConfig object.

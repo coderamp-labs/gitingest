@@ -51,7 +51,7 @@ def format_node(node: FileSystemNode, query: IngestionQuery) -> tuple[str, str, 
         summary += f"File: {node.name}\n"
         summary += f"Lines: {len(node.content.splitlines()):,}\n"
 
-    tree = "Directory structure:\n" + _create_tree_structure(query, node=node)
+    tree = _digest_preamble(query) + "Directory structure:\n" + _create_tree_structure(query, node=node)
 
     content = _gather_file_contents(node)
 
@@ -104,6 +104,24 @@ def _create_summary_prefix(query: IngestionQuery, *, single_file: bool = False) 
         parts.append(f"Subpath: {query.subpath}")
 
     return "\n".join(parts) + "\n"
+
+
+def _digest_preamble(query: IngestionQuery) -> str:
+    """Return the command line and, for compares, the resolved commit SHAs.
+
+    The command is the gitingest invocation as typed. Library calls that have no
+    invocation omit that line. An empty string means there is nothing to prepend.
+    """
+    lines: list[str] = []
+    if query.invocation:
+        lines.append(f"Digest generated with: {query.invocation}")
+    if query.diff_target == DiffTarget.COMMIT and query.diff_a and query.diff_b:
+        lines.append(f"Commits: {query.diff_a} {query.diff_b}")
+    elif query.diff_a and query.diff_target in {DiffTarget.WORKTREE, DiffTarget.INDEX}:
+        lines.append(f"Commits: {query.diff_a}")
+    if not lines:
+        return ""
+    return "\n".join(lines) + "\n\n"
 
 
 def _compare_summary_line(query: IngestionQuery) -> str | None:

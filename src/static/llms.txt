@@ -204,6 +204,9 @@ gitingest https://github.com/user/repo --diff abc123 def456 --changed-only -o -
 
 # Include deleted bodies in a changed-only digest
 gitingest https://github.com/user/repo --diff abc123 def456 --changed-only --include-deleted -o -
+
+# Append `git log --oneline` for the commit range (off by default; two commits only)
+gitingest https://github.com/user/repo --diff abc123 def456 --include-commits -o -
 ```
 
 **Key Parameters for AI Agents**:
@@ -219,6 +222,7 @@ gitingest https://github.com/user/repo --diff abc123 def456 --changed-only --inc
 - `--exclude-deleted`: With `--diff`, omit deleted file contents (included by default in full-snapshot mode)
 - `--changed-only`: With `--diff`, emit only changed files; deleted bodies omitted by default
 - `--include-deleted`: With `--changed-only`, include deleted file contents
+- `--include-commits`: With a two-commit `--diff`, append `git log --oneline` for `A..B` (newest first, base excluded). Rejected for working-tree and index compares
 
 ### 4.2 Python Package (Best for Code Integration)
 ```python

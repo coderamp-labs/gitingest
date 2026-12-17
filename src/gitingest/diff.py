@@ -11,7 +11,7 @@ import git
 
 from gitingest.config import MAX_FILES, MAX_TOTAL_SIZE_BYTES
 from gitingest.ingestion import _process_node
-from gitingest.output_formatter import _create_summary_prefix, _format_token_count
+from gitingest.output_formatter import _create_summary_prefix, _digest_preamble, _format_token_count
 from gitingest.schemas import DiffTarget, FileSystemNode, FileSystemNodeType, FileSystemStats
 from gitingest.schemas.filesystem import SEPARATOR
 from gitingest.utils.file_utils import _decodes, _get_preferred_encodings
@@ -95,6 +95,7 @@ def ingest_diff(query: IngestionQuery) -> tuple[str, str, str]:
             "remote URLs have no working tree or index"
         )
         raise ValueError(msg)
+    _require_commit_range_for_include_commits(query)
 
     logger.info(
         "Starting compare ingestion",
@@ -170,7 +171,7 @@ def _format_full_snapshot(
     root_node = _build_snapshot_root(repo, query)
     _append_deleted_nodes(root_node, query, deleted_items)
 
-    tree = _diff_provenance_header(query) + "Directory structure:\n" + _create_compare_tree(
+    tree = _digest_preamble(query) + "Directory structure:\n" + _create_compare_tree(
         query,
         node=root_node,
         changed_by_path=changed_by_path,
@@ -184,6 +185,7 @@ def _format_full_snapshot(
     )
     if content and not content.endswith("\n"):
         content += "\n"
+    content = _append_commit_log(repo, query, content)
 
     summary = _create_summary_prefix(query)
     summary += f"Files analyzed: {root_node.file_count}\n"
@@ -365,10 +367,11 @@ def _format_changed_only(
             if section:
                 sections.append(section)
 
-    tree = _diff_provenance_header(query) + "\n".join(tree_lines) + "\n"
+    tree = _digest_preamble(query) + "\n".join(tree_lines) + "\n"
     content = "\n".join(sections)
     if content and not content.endswith("\n"):
         content += "\n"
+    content = _append_commit_log(repo, query, content)
 
     summary = _create_summary_prefix(query)
     summary += f"Files changed: {len(items)}\n"
@@ -644,20 +647,35 @@ def _blob_size(repo: git.Repo, ref: str, rel_path: str, *, index: bool = False) 
         return None
 
 
-def _diff_provenance_header(query: IngestionQuery) -> str:
-    """Return the git diff command and the resolved commit SHAs for the digest header.
-
-    Placed at the top of the written digest so the file records how the comparison
-    was produced. Commit-to-commit compares list both full SHAs; worktree and index
-    compares list the single resolved base commit.
-    """
-    command = " ".join(["git", "diff", *_git_diff_args(query, f"-U{_FULL_CONTEXT_UNIFIED}")])
-    lines = [f"Command: {command}"]
+def _require_commit_range_for_include_commits(query: IngestionQuery) -> None:
+    """Raise when ``include_commits`` is set without a two-commit compare."""
+    if not query.include_commits:
+        return
     if query.diff_target == DiffTarget.COMMIT and query.diff_a and query.diff_b:
-        lines.append(f"Commits: {query.diff_a} {query.diff_b}")
-    elif query.diff_a:
-        lines.append(f"Commits: {query.diff_a}")
-    return "\n".join(lines) + "\n\n"
+        return
+    msg = (
+        "--include-commits applies only to a two-commit compare. "
+        "Working-tree and index compares have no commit range."
+    )
+    raise ValueError(msg)
+
+
+def _append_commit_log(repo: git.Repo, query: IngestionQuery, content: str) -> str:
+    """Append ``git log --oneline`` for ``diff_a..diff_b`` when requested.
+
+    The base commit is excluded and the target is included, matching ``git log A..B``.
+    Newest commits come first. ``--no-decorate`` keeps branch names out of the digest.
+    """
+    if not query.include_commits:
+        return content
+    log = repo.git.log("--oneline", "--no-decorate", f"{query.diff_a}..{query.diff_b}")
+    body = log.strip() or "(no commits)"
+    section = f"Commit log:\n{body}\n"
+    if not content:
+        return section
+    if not content.endswith("\n"):
+        content += "\n"
+    return f"{content}\n{section}"
 
 
 def _git_diff_args(query: IngestionQuery, *extra: str) -> list[str]:

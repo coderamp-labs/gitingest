@@ -9,13 +9,7 @@ import git
 import pytest
 
 from gitingest.__main__ import _coalesce_diff_args
-from gitingest.diff import (
-    ChangedFile,
-    DiffStatus,
-    _FULL_CONTEXT_UNIFIED,
-    _should_include_changed_file,
-    ingest_diff,
-)
+from gitingest.diff import ChangedFile, DiffStatus, _should_include_changed_file, ingest_diff
 from gitingest.entrypoint import _configure_compare, ingest_async
 from gitingest.query_parser import parse_remote_repo
 from gitingest.schemas import DiffTarget, IngestionQuery
@@ -145,14 +139,13 @@ def test_ingest_diff_includes_unchanged_context(tmp_path: Path) -> None:
     assert "+version two" in content
     assert "[DELETED] FILE: deleted.txt" in content
     assert "soon gone" in content
-    assert tree.startswith(
-        f"Command: git diff -U{_FULL_CONTEXT_UNIFIED} {commit_a} {commit_b}\n"
-        f"Commits: {commit_a} {commit_b}\n",
-    )
+    assert "Commit log:" not in content
+    assert tree.startswith(f"Commits: {commit_a} {commit_b}\n")
+    assert "git diff" not in tree.split("Directory structure:", maxsplit=1)[0]
 
 
-def test_ingest_diff_header_resolves_symbolic_refs(tmp_path: Path) -> None:
-    """The digest header records the git diff command and both full commit SHAs."""
+def test_ingest_diff_header_records_typed_command_and_shas(tmp_path: Path) -> None:
+    """The digest header keeps the typed gitingest command and the resolved SHAs."""
     repo, commit_a, commit_b = _make_repo_with_history(tmp_path)
     repo.git.checkout(commit_b)
     query = IngestionQuery(
@@ -163,16 +156,17 @@ def test_ingest_diff_header_resolves_symbolic_refs(tmp_path: Path) -> None:
         diff_b="HEAD",
         diff_target=DiffTarget.COMMIT,
         changed_only=True,
+        invocation="gitingest . --diff HEAD~1 HEAD",
     )
 
     _, tree, _ = ingest_diff(query)
 
-    assert tree.startswith(
-        f"Command: git diff -U{_FULL_CONTEXT_UNIFIED} {commit_a} {commit_b}\n"
-        f"Commits: {commit_a} {commit_b}\n",
-    )
-    assert "HEAD" not in tree.split("Directory structure:", maxsplit=1)[0]
-    assert "HEAD" not in tree.split("Changed files:", maxsplit=1)[0]
+    header = tree.split("Changed files:", maxsplit=1)[0]
+    assert header.startswith("Digest generated with: gitingest . --diff HEAD~1 HEAD\n")
+    commits_line = next(line for line in header.splitlines() if line.startswith("Commits:"))
+    assert commits_line == f"Commits: {commit_a} {commit_b}"
+    assert "HEAD" not in commits_line
+    assert "git diff" not in header
 
 
 def test_ingest_diff_nests_deleted_files(tmp_path: Path) -> None:
@@ -503,7 +497,8 @@ def test_ingest_diff_worktree_includes_dirty_and_untracked(tmp_path: Path) -> No
     summary, tree, content = ingest_diff(query)
 
     assert "WORKTREE" in summary or "Compare:" in summary
-    assert tree.startswith(f"Command: git diff -U{_FULL_CONTEXT_UNIFIED} {commit_a}\nCommits: {commit_a}\n")
+    assert tree.startswith(f"Commits: {commit_a}\n")
+    assert "git diff" not in tree.split("Directory structure:", maxsplit=1)[0]
     assert "[MODIFIED] keep.txt" in tree or "[MODIFIED] modified.txt" in tree
     assert "untracked.md" in tree
     assert "FILE: untracked.md" in content
@@ -536,9 +531,8 @@ def test_ingest_diff_staged_reads_index(tmp_path: Path) -> None:
     summary, tree, content = ingest_diff(query)
 
     assert "INDEX" in summary or "Compare:" in summary
-    assert tree.startswith(
-        f"Command: git diff -U{_FULL_CONTEXT_UNIFIED} --cached {commit_a}\nCommits: {commit_a}\n",
-    )
+    assert tree.startswith(f"Commits: {commit_a}\n")
+    assert "git diff" not in tree.split("Directory structure:", maxsplit=1)[0]
     assert "[MODIFIED] modified.txt" in tree
     assert "staged version" in content
     assert "unstaged dirty" not in content
@@ -585,6 +579,79 @@ async def test_ingest_async_staged_only(tmp_path: Path) -> None:
     assert "INDEX" in summary
     assert "index only" in content
     assert "unstaged after staging" not in content
+
+
+def test_include_commits_appends_oneline_log(tmp_path: Path) -> None:
+    """``include_commits`` appends ``git log --oneline A..B``, newest first, after file bodies."""
+    repo, commit_a, _commit_b = _make_repo_with_history(tmp_path)
+    repo_dir = tmp_path / "repo"
+    (repo_dir / "added.txt").write_text("brand new\nmore\n", encoding="utf-8")
+    repo.index.add(["added.txt"])
+    commit_c = repo.index.commit("third").hexsha
+
+    query = IngestionQuery(
+        local_path=repo_dir,
+        slug="repo",
+        id=uuid.uuid4(),
+        diff_a=commit_a,
+        diff_b=commit_c,
+        diff_target=DiffTarget.COMMIT,
+        ignore_patterns={"*.log"},
+        include_commits=True,
+    )
+
+    _, _, content = ingest_diff(query)
+
+    expected = repo.git.log("--oneline", "--no-decorate", f"{commit_a}..{commit_c}").strip()
+    assert content.rstrip().endswith(f"Commit log:\n{expected}")
+    file_body, _, section = content.rpartition("\nCommit log:\n")
+    assert "[MODIFIED] FILE: modified.txt" in file_body
+    assert section.index("third") < section.index("second")
+    assert "initial" not in section
+
+
+def test_include_commits_empty_range(tmp_path: Path) -> None:
+    """A range with no commits still gets an explicit section at the end."""
+    _, commit_a, _commit_b = _make_repo_with_history(tmp_path)
+    query = IngestionQuery(
+        local_path=tmp_path / "repo",
+        slug="repo",
+        id=uuid.uuid4(),
+        diff_a=commit_a,
+        diff_b=commit_a,
+        diff_target=DiffTarget.COMMIT,
+        include_commits=True,
+        changed_only=True,
+    )
+
+    _, _, content = ingest_diff(query)
+
+    assert content.rstrip().endswith("Commit log:\n(no commits)")
+
+
+def test_include_commits_rejects_worktree_and_index(tmp_path: Path) -> None:
+    """Working-tree and index compares cannot append a commit log."""
+    _, commit_a, _commit_b = _make_repo_with_history(tmp_path)
+    for target in (DiffTarget.WORKTREE, DiffTarget.INDEX):
+        query = IngestionQuery(
+            local_path=tmp_path / "repo",
+            slug="repo",
+            id=uuid.uuid4(),
+            diff_a=commit_a,
+            diff_target=target,
+            include_commits=True,
+        )
+        with pytest.raises(ValueError, match="include-commits"):
+            ingest_diff(query)
+
+
+@pytest.mark.asyncio
+async def test_ingest_async_include_commits_requires_two_commits(tmp_path: Path) -> None:
+    """``include_commits`` without a two-commit compare is an error."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    with pytest.raises(ValueError, match="include-commits"):
+        await ingest_async(str(repo_dir), include_commits=True, output=None)
 
 
 def test_configure_compare_rejects_worktree_for_remote_url(tmp_path: Path) -> None:

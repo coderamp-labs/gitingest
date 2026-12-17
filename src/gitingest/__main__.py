@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 from typing import TypedDict
 
 import click
@@ -34,6 +35,7 @@ class _CLIArgs(TypedDict):
     exclude_deleted: bool
     include_deleted: bool
     changed_only: bool
+    include_commits: bool
 
 
 _DIFF_OPTION_FLAGS = frozenset({"-d", "--diff"})
@@ -69,7 +71,22 @@ class _DiffAwareCommand(click.Command):
 
     def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
         """Coalesce space-separated ``--diff`` / ``-d`` refs before normal parsing."""
+        ctx.meta["gitingest_args"] = list(args)
         return super().parse_args(ctx, _coalesce_diff_args(args))
+
+
+def _typed_gitingest_command() -> str:
+    """Return the gitingest command line as it was invoked.
+
+    Arguments are taken before ``--diff A B`` is rewritten for Click, then quoted
+    so the line can be copied. The program name is always ``gitingest``.
+    """
+    ctx = click.get_current_context()
+    args = ctx.meta.get("gitingest_args", [])
+    rendered = " ".join(shlex.quote(str(arg)) for arg in args)
+    if rendered:
+        return f"gitingest {rendered}"
+    return "gitingest"
 
 
 @click.command(cls=_DiffAwareCommand)
@@ -161,6 +178,15 @@ class _DiffAwareCommand(click.Command):
         "Deleted file bodies are omitted by default in this mode."
     ),
 )
+@click.option(
+    "--include-commits",
+    is_flag=True,
+    default=False,
+    help=(
+        "With a two-commit --diff, append `git log --oneline` for A..B at the end of the digest. "
+        "Off by default. Not valid for working-tree or index compares."
+    ),
+)
 def main(**cli_kwargs: Unpack[_CLIArgs]) -> None:
     """Run the CLI entry point to analyze a repo / directory and dump its contents.
 
@@ -201,6 +227,7 @@ def main(**cli_kwargs: Unpack[_CLIArgs]) -> None:
         $ gitingest . --diff HEAD~1 HEAD --changed-only
         $ gitingest . --diff HEAD~1 HEAD --exclude-deleted
         $ gitingest . --diff HEAD~1 HEAD --changed-only --include-deleted
+        $ gitingest . --diff HEAD~1 HEAD --include-commits
 
     Compare against the working tree or index (local repos only):
         $ gitingest . --diff HEAD
@@ -209,7 +236,7 @@ def main(**cli_kwargs: Unpack[_CLIArgs]) -> None:
         $ gitingest . --diff HEAD --staged
 
     """
-    asyncio.run(_async_main(**cli_kwargs))
+    asyncio.run(_async_main(**cli_kwargs, invocation=_typed_gitingest_command()))
 
 
 async def _async_main(
@@ -228,6 +255,8 @@ async def _async_main(
     exclude_deleted: bool = False,
     include_deleted: bool = False,
     changed_only: bool = False,
+    include_commits: bool = False,
+    invocation: str | None = None,
 ) -> None:
     """Analyze a directory or repository and create a text dump of its contents.
 
@@ -267,6 +296,12 @@ async def _async_main(
         If ``True``, include deleted file contents with ``--changed-only`` (default: ``False``).
     changed_only : bool
         If ``True``, compare mode emits only changed files (default: ``False``).
+    include_commits : bool
+        If ``True``, append ``git log --oneline`` for the two-commit range at the end of the digest
+        (default: ``False``).
+    invocation : str | None
+        The gitingest command line to record at the top of the digest. The CLI sets this from
+        the arguments it was invoked with.
 
     Raises
     ------
@@ -299,7 +334,7 @@ async def _async_main(
         else:
             omit_deleted = changed_only
 
-        diff_arg: tuple[str, ...] | None = diff if diff else None
+        diff_arg: tuple[str, ...] | None = diff or None
 
         summary, _, _ = await ingest_async(
             source,
@@ -315,6 +350,8 @@ async def _async_main(
             staged=staged,
             omit_deleted=omit_deleted,
             changed_only=changed_only,
+            include_commits=include_commits,
+            invocation=invocation,
         )
     except Exception as exc:
         # Convert any exception into Click.Abort so that exit status is non-zero

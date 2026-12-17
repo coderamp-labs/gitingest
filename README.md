@@ -170,6 +170,9 @@ gitingest . --diff HEAD~1 HEAD --exclude-deleted -o -
 
 # Include deleted bodies in a changed-only digest
 gitingest . --diff HEAD~1 HEAD --changed-only --include-deleted -o -
+
+# Append `git log --oneline` for the commit range (off by default)
+gitingest . --diff HEAD~1 HEAD --include-commits -o -
 ```
 
 With one `--diff` ref, gitingest mirrors `git diff <ref>` (working tree). With
@@ -180,6 +183,9 @@ commits and read the full snapshot from the second commit's git tree.
 Deleted file bodies are included by default in full-snapshot compare (useful when reviewing
 refactors). Pass `--exclude-deleted` to omit them. `--changed-only` emits a minimal
 changed-files digest and omits deleted bodies unless you also pass `--include-deleted`.
+`--include-commits` appends `git log --oneline --no-decorate A..B` (newest first, base
+commit excluded) at the end of a two-commit digest. It is rejected for working-tree and
+index compares.
 Existing include/exclude patterns, size limits, and gitignore rules still apply to both
 changed and unchanged files.
 
@@ -229,6 +235,7 @@ summary, tree, content = ingest(
     diff=("abc123", "def456"),
     # omit_deleted=False by default for full snapshot; True when changed_only=True
     # changed_only=False by default; set True for changed-files-only output
+    # include_commits=True appends `git log --oneline` for abc123..def456
 )
 ```
 

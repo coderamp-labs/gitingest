@@ -79,6 +79,8 @@ async def test_parse_query_without_host(
         "diff_target": None,
         "omit_deleted": False,
         "changed_only": False,
+        "include_commits": False,
+        "invocation": None,
     }
 
     assert actual == expected
