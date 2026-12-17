@@ -9,7 +9,13 @@ import git
 import pytest
 
 from gitingest.__main__ import _coalesce_diff_args
-from gitingest.diff import ChangedFile, DiffStatus, _should_include_changed_file, ingest_diff
+from gitingest.diff import (
+    ChangedFile,
+    DiffStatus,
+    _FULL_CONTEXT_UNIFIED,
+    _should_include_changed_file,
+    ingest_diff,
+)
 from gitingest.entrypoint import _configure_compare, ingest_async
 from gitingest.query_parser import parse_remote_repo
 from gitingest.schemas import DiffTarget, IngestionQuery
@@ -139,6 +145,34 @@ def test_ingest_diff_includes_unchanged_context(tmp_path: Path) -> None:
     assert "+version two" in content
     assert "[DELETED] FILE: deleted.txt" in content
     assert "soon gone" in content
+    assert tree.startswith(
+        f"Command: git diff -U{_FULL_CONTEXT_UNIFIED} {commit_a} {commit_b}\n"
+        f"Commits: {commit_a} {commit_b}\n",
+    )
+
+
+def test_ingest_diff_header_resolves_symbolic_refs(tmp_path: Path) -> None:
+    """The digest header records the git diff command and both full commit SHAs."""
+    repo, commit_a, commit_b = _make_repo_with_history(tmp_path)
+    repo.git.checkout(commit_b)
+    query = IngestionQuery(
+        local_path=tmp_path / "repo",
+        slug="repo",
+        id=uuid.uuid4(),
+        diff_a="HEAD~1",
+        diff_b="HEAD",
+        diff_target=DiffTarget.COMMIT,
+        changed_only=True,
+    )
+
+    _, tree, _ = ingest_diff(query)
+
+    assert tree.startswith(
+        f"Command: git diff -U{_FULL_CONTEXT_UNIFIED} {commit_a} {commit_b}\n"
+        f"Commits: {commit_a} {commit_b}\n",
+    )
+    assert "HEAD" not in tree.split("Directory structure:", maxsplit=1)[0]
+    assert "HEAD" not in tree.split("Changed files:", maxsplit=1)[0]
 
 
 def test_ingest_diff_nests_deleted_files(tmp_path: Path) -> None:
@@ -469,6 +503,7 @@ def test_ingest_diff_worktree_includes_dirty_and_untracked(tmp_path: Path) -> No
     summary, tree, content = ingest_diff(query)
 
     assert "WORKTREE" in summary or "Compare:" in summary
+    assert tree.startswith(f"Command: git diff -U{_FULL_CONTEXT_UNIFIED} {commit_a}\nCommits: {commit_a}\n")
     assert "[MODIFIED] keep.txt" in tree or "[MODIFIED] modified.txt" in tree
     assert "untracked.md" in tree
     assert "FILE: untracked.md" in content
@@ -501,6 +536,9 @@ def test_ingest_diff_staged_reads_index(tmp_path: Path) -> None:
     summary, tree, content = ingest_diff(query)
 
     assert "INDEX" in summary or "Compare:" in summary
+    assert tree.startswith(
+        f"Command: git diff -U{_FULL_CONTEXT_UNIFIED} --cached {commit_a}\nCommits: {commit_a}\n",
+    )
     assert "[MODIFIED] modified.txt" in tree
     assert "staged version" in content
     assert "unstaged dirty" not in content

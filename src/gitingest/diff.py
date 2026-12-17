@@ -170,7 +170,7 @@ def _format_full_snapshot(
     root_node = _build_snapshot_root(repo, query)
     _append_deleted_nodes(root_node, query, deleted_items)
 
-    tree = "Directory structure:\n" + _create_compare_tree(
+    tree = _diff_provenance_header(query) + "Directory structure:\n" + _create_compare_tree(
         query,
         node=root_node,
         changed_by_path=changed_by_path,
@@ -365,7 +365,7 @@ def _format_changed_only(
             if section:
                 sections.append(section)
 
-    tree = "\n".join(tree_lines) + "\n"
+    tree = _diff_provenance_header(query) + "\n".join(tree_lines) + "\n"
     content = "\n".join(sections)
     if content and not content.endswith("\n"):
         content += "\n"
@@ -642,6 +642,22 @@ def _blob_size(repo: git.Repo, ref: str, rel_path: str, *, index: bool = False) 
         return int(repo.git.cat_file("-s", spec).strip())
     except (git.GitCommandError, ValueError):
         return None
+
+
+def _diff_provenance_header(query: IngestionQuery) -> str:
+    """Return the git diff command and the resolved commit SHAs for the digest header.
+
+    Placed at the top of the written digest so the file records how the comparison
+    was produced. Commit-to-commit compares list both full SHAs; worktree and index
+    compares list the single resolved base commit.
+    """
+    command = " ".join(["git", "diff", *_git_diff_args(query, f"-U{_FULL_CONTEXT_UNIFIED}")])
+    lines = [f"Command: {command}"]
+    if query.diff_target == DiffTarget.COMMIT and query.diff_a and query.diff_b:
+        lines.append(f"Commits: {query.diff_a} {query.diff_b}")
+    elif query.diff_a:
+        lines.append(f"Commits: {query.diff_a}")
+    return "\n".join(lines) + "\n\n"
 
 
 def _git_diff_args(query: IngestionQuery, *extra: str) -> list[str]:
