@@ -45,6 +45,7 @@ You can also replace `hub` with `ingest` in any GitHub URL to access the corresp
 
 - **Easy code context**: Get a text digest from a Git repository URL or a directory
 - **Smart Formatting**: Optimized output format for LLM prompts
+- **Commit comparison**: Full codebase snapshot with changed files as full-context unified diffs
 - **Statistics about**:
   - File and directory structure
   - Size of the extract
@@ -139,6 +140,55 @@ gitingest https://github.com/username/repo-with-submodules --include-submodules
 By default, files listed in `.gitignore` are skipped. Use `--include-gitignored` if you
 need those files in the digest.
 
+To compare commits (or any refs), gitingest builds a **full snapshot at the target**
+and renders changed files as full-context unified diffs (so callers, schemas, and
+other untouched context stay in the digest):
+
+```bash
+# Local repository — two commits (`-d` is short for `--diff`)
+gitingest . -d HEAD~1 HEAD -o -
+
+# Local repository — against the working tree (unstaged + staged on tracked files)
+gitingest . --diff HEAD -o -
+gitingest . --diff origin/main -o -
+
+# Local repository — against the index / staging area
+gitingest . --staged -o -
+gitingest . --diff HEAD --staged -o -
+
+# Remote repository (commit-to-commit only; no working tree or index)
+gitingest https://github.com/user/repo --diff abc123 def456 -o -
+
+# Or via compare URL (also works with ... as used on GitHub)
+gitingest https://github.com/user/repo/compare/abc123..def456 -o -
+
+# Only changed files (no unchanged snapshot context; deleted bodies omitted)
+gitingest . --diff HEAD~1 HEAD --changed-only -o -
+
+# Omit deleted file bodies from a full-snapshot compare
+gitingest . --diff HEAD~1 HEAD --exclude-deleted -o -
+
+# Include deleted bodies in a changed-only digest
+gitingest . --diff HEAD~1 HEAD --changed-only --include-deleted -o -
+
+# Append `git log --oneline` for the commit range (off by default)
+gitingest . --diff HEAD~1 HEAD --include-commits -o -
+```
+
+With one `--diff` ref, gitingest mirrors `git diff <ref>` (working tree). With
+`--staged` / `--cached`, it mirrors `git diff --cached [<ref>]` (index). Those
+modes require a local repository. Two refs (or a remote `/compare/` URL) compare
+commits and read the full snapshot from the second commit's git tree.
+
+Deleted file bodies are included by default in full-snapshot compare (useful when reviewing
+refactors). Pass `--exclude-deleted` to omit them. `--changed-only` emits a minimal
+changed-files digest and omits deleted bodies unless you also pass `--include-deleted`.
+`--include-commits` appends `git log --oneline --no-decorate A..B` (newest first, base
+commit excluded) at the end of a two-commit digest. It is rejected for working-tree and
+index compares.
+Existing include/exclude patterns, size limits, and gitignore rules still apply to both
+changed and unchanged files.
+
 By default, the digest is written to a text file (`digest.txt`) in your current working directory. You can customize the output in two ways:
 
 - Use `--output/-o <filename>` to write to a specific file.
@@ -178,6 +228,15 @@ summary, tree, content = ingest("https://github.com/username/private-repo")
 
 # Include repository submodules
 summary, tree, content = ingest("https://github.com/username/repo-with-submodules", include_submodules=True)
+
+# Compare two commits: full snapshot at def456 with embedded diffs
+summary, tree, content = ingest(
+    "https://github.com/username/repo",
+    diff=("abc123", "def456"),
+    # omit_deleted=False by default for full snapshot; True when changed_only=True
+    # changed_only=False by default; set True for changed-files-only output
+    # include_commits=True appends `git log --oneline` for abc123..def456
+)
 ```
 
 By default, this won't write a file but can be enabled with the `output` argument.

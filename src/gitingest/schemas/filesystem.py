@@ -49,6 +49,7 @@ class FileSystemNode:  # pylint: disable=too-many-instance-attributes
     dir_count: int = 0
     depth: int = 0
     children: list[FileSystemNode] = field(default_factory=list)
+    link_target: str = ""
 
     def sort_children(self) -> None:
         """Sort the children nodes of a directory according to a specific order.

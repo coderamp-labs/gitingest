@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import requests.exceptions
 import tiktoken
 
-from gitingest.schemas import FileSystemNode, FileSystemNodeType
+from gitingest.schemas import DiffTarget, FileSystemNode, FileSystemNodeType
 from gitingest.utils.compat_func import readlink
 from gitingest.utils.logging_config import get_logger
 
@@ -51,7 +51,7 @@ def format_node(node: FileSystemNode, query: IngestionQuery) -> tuple[str, str, 
         summary += f"File: {node.name}\n"
         summary += f"Lines: {len(node.content.splitlines()):,}\n"
 
-    tree = "Directory structure:\n" + _create_tree_structure(query, node=node)
+    tree = _digest_preamble(query) + "Directory structure:\n" + _create_tree_structure(query, node=node)
 
     content = _gather_file_contents(node)
 
@@ -88,18 +88,55 @@ def _create_summary_prefix(query: IngestionQuery, *, single_file: bool = False) 
         # Local scenario
         parts.append(f"Directory: {query.slug}")
 
-    if query.tag:
-        parts.append(f"Tag: {query.tag}")
-    elif query.branch and query.branch not in ("main", "master"):
-        parts.append(f"Branch: {query.branch}")
+    compare_line = _compare_summary_line(query)
+    if compare_line:
+        parts.append(compare_line)
+    else:
+        if query.tag:
+            parts.append(f"Tag: {query.tag}")
+        elif query.branch and query.branch not in ("main", "master"):
+            parts.append(f"Branch: {query.branch}")
 
-    if query.commit:
-        parts.append(f"Commit: {query.commit}")
+        if query.commit:
+            parts.append(f"Commit: {query.commit}")
 
     if query.subpath != "/" and not single_file:
         parts.append(f"Subpath: {query.subpath}")
 
     return "\n".join(parts) + "\n"
+
+
+def _digest_preamble(query: IngestionQuery) -> str:
+    """Return the command line and, for compares, the resolved commit SHAs.
+
+    The command is the gitingest invocation as typed. Library calls that have no
+    invocation omit that line. An empty string means there is nothing to prepend.
+    """
+    lines: list[str] = []
+    if query.invocation:
+        lines.append(f"Digest generated with: {query.invocation}")
+    if query.diff_target == DiffTarget.COMMIT and query.diff_a and query.diff_b:
+        lines.append(f"Commits: {query.diff_a} {query.diff_b}")
+    elif query.diff_a and query.diff_target in {DiffTarget.WORKTREE, DiffTarget.INDEX}:
+        lines.append(f"Commits: {query.diff_a}")
+    if not lines:
+        return ""
+    return "\n".join(lines) + "\n\n"
+
+
+def _compare_summary_line(query: IngestionQuery) -> str | None:
+    """Return a ``Compare:`` summary line when compare mode is active."""
+    if not query.diff_a or not query.diff_target:
+        return None
+    if query.diff_target == DiffTarget.COMMIT and query.diff_b:
+        return f"Compare: {query.diff_a}..{query.diff_b}"
+    if query.diff_target == DiffTarget.WORKTREE:
+        return f"Compare: {query.diff_a}..WORKTREE"
+    if query.diff_target == DiffTarget.INDEX:
+        return f"Compare: {query.diff_a}..INDEX"
+    if query.diff_b:
+        return f"Compare: {query.diff_a}..{query.diff_b}"
+    return None
 
 
 def _gather_file_contents(node: FileSystemNode) -> str:

@@ -57,6 +57,17 @@ def test_cli_writes_file(
     # File side-effect
     sarif_file = tmp_path / OUTPUT_FILE_NAME
     assert sarif_file.exists() is expect_file, f"{OUTPUT_FILE_NAME} existence did not match expectation"
+    if expect_file:
+        digest = sarif_file.read_text(encoding="utf-8")
+        assert digest.startswith(f"Digest generated with: gitingest {' '.join(cli_args)}\n")
+
+
+def test_cli_rejects_conflicting_deleted_flags() -> None:
+    """``--exclude-deleted`` and ``--include-deleted`` cannot both be set."""
+    result = _invoke_isolated_cli_runner([".", "--exclude-deleted", "--include-deleted"])
+
+    assert result.exit_code != 0
+    assert "--exclude-deleted and --include-deleted cannot be used together" in result.stderr
 
 
 def test_cli_with_stdout_output() -> None:
@@ -71,6 +82,9 @@ def test_cli_with_stdout_output() -> None:
 
         # ─── core expectations (stdout) ────────────────────────────────────-
         assert result.exit_code == 0, f"CLI exited with code {result.exit_code}, stderr: {result.stderr}"
+        assert result.stdout.startswith(
+            "Digest generated with: gitingest ./ --output - --exclude-pattern tests/\n",
+        )
         assert "---" in result.stdout, "Expected file separator '---' not found in STDOUT"
         assert "src/gitingest/__main__.py" in result.stdout, (
             "Expected content (e.g., src/gitingest/__main__.py) not found in STDOUT"

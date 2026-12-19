@@ -184,15 +184,45 @@ gitingest https://github.com/user/repo -o my_analysis.txt
 
 # Ultra-concise example for small files only
 gitingest https://github.com/user/repo -i "*.py" -s 51200 -o -
+
+# Compare two commits/refs: full snapshot at commitB with embedded full-context diffs
+gitingest https://github.com/user/repo --diff abc123 def456 -o -
+gitingest . --diff HEAD~1 HEAD -i "src/**/*.py" -o -
+gitingest https://github.com/user/repo/compare/abc123..def456 -o -
+
+# Local working tree / index (local repos only)
+gitingest . --diff HEAD -o -
+gitingest . --diff origin/main -o -
+gitingest . --staged -o -
+gitingest . --diff HEAD --staged -o -
+
+# Omit deleted file bodies from a full-snapshot compare
+gitingest https://github.com/user/repo --diff abc123 def456 --exclude-deleted -o -
+
+# Only changed files (skip unchanged snapshot context; deleted bodies omitted)
+gitingest https://github.com/user/repo --diff abc123 def456 --changed-only -o -
+
+# Include deleted bodies in a changed-only digest
+gitingest https://github.com/user/repo --diff abc123 def456 --changed-only --include-deleted -o -
+
+# Append `git log --oneline` for the commit range (off by default; two commits only)
+gitingest https://github.com/user/repo --diff abc123 def456 --include-commits -o -
 ```
 
 **Key Parameters for AI Agents**:
-- `-s` / `--max-size`: Maximum file size in bytes to process (default: no limit)
+- `-s` / `--max-size`: Maximum file size in bytes to process (default: 10485760, 10 MB)
 - `-i` / `--include-pattern`: Include files matching Unix shell-style wildcards
 - `-e` / `--exclude-pattern`: Exclude files matching Unix shell-style wildcards
 - `-b` / `--branch`: Specify branch to analyze (defaults to repository's default branch)
 - `-t` / `--token`: GitHub personal access token for private repositories
 - `-o` / `--output`: Stream to STDOUT with `-` (default saves to `digest.txt`)
+- `-d` / `--diff <ref>`: Diff `<ref>` against the working tree (local repos); full snapshot from disk
+- `-d` / `--diff <commitA> <commitB>`: Full snapshot at `<commitB>` with changed files as full-context unified diffs (`git diff -U999999`)
+- `--staged` / `--cached`: Diff against the index (`git diff --cached`); optional `--diff <ref>` base (default `HEAD`); local repos only
+- `--exclude-deleted`: With `--diff`, omit deleted file contents (included by default in full-snapshot mode)
+- `--changed-only`: With `--diff`, emit only changed files; deleted bodies omitted by default
+- `--include-deleted`: With `--changed-only`, include deleted file contents
+- `--include-commits`: With a two-commit `--diff`, append `git log --oneline` for `A..B` (newest first, base excluded). Rejected for working-tree and index compares
 
 ### 4.2 Python Package (Best for Code Integration)
 ```python
@@ -229,6 +259,16 @@ def stream_process_repo(repo_url: str):
     # Process in chunks to manage memory
     for file_content in split_content(content):
         yield analyze_file(file_content)
+
+# Compare two commits for PR / regression review (full snapshot + embedded diffs)
+def review_commit_range(repo_url: str, base: str, head: str):
+    summary, tree, content = ingest(
+        repo_url,
+        diff=(base, head),
+        # omit_deleted defaults to False here; True when changed_only=True
+        changed_only=False,  # include unchanged files for cross-file context (default)
+    )
+    return summary, tree, content
 
 # Filtering with exclude patterns
 def analyze_without_deps(repo_url: str):
@@ -345,7 +385,7 @@ def ingest_with_token_rotation(repo_url: str, token_manager):
 
 | Use Case | Recommended Method | Example Implementation |
 |----------|-------------------|----------------------|
-| **Code Review Bot** | Python async | `await ingest_async(pr_repo)` → analyze changes |
+| **Code Review Bot** | Python/`--diff` | `ingest(repo, diff=(base, head))` or `gitingest repo --diff base head -o -` |
 | **Documentation Generator** | CLI with filtering | `gitingest repo -i "*.py" -i "*.md" -o -` |
 | **Vulnerability Scanner** | Python with error handling | Batch process multiple repos |
 | **Code Search Engine** | CLI → Vector DB | `gitingest repo -o - \| embed \| store` |

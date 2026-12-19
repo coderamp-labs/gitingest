@@ -74,6 +74,13 @@ async def test_parse_query_without_host(
         "max_file_size": MAX_FILE_SIZE,
         "include_patterns": None,
         "include_submodules": False,
+        "diff_a": None,
+        "diff_b": None,
+        "diff_target": None,
+        "omit_deleted": False,
+        "changed_only": False,
+        "include_commits": False,
+        "invocation": None,
     }
 
     assert actual == expected

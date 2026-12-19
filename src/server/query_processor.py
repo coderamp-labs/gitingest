@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from gitingest.clone import clone_repo
+from gitingest.diff import ingest_diff
 from gitingest.ingestion import ingest_query
 from gitingest.query_parser import parse_remote_repo
 from gitingest.utils.git_utils import resolve_commit, validate_github_token
@@ -41,6 +42,13 @@ def _cleanup_repository(clone_config: CloneConfig) -> None:
             logger.info("Successfully cleaned up repository", extra={"local_path": str(local_path)})
     except (PermissionError, OSError):
         logger.exception("Could not delete repository", extra={"local_path": str(clone_config.local_path)})
+
+
+def _compare_cache_options(query: IngestionQuery) -> str | None:
+    """Return compare-mode options for S3 cache keying, or ``None`` when not comparing."""
+    if not (query.diff_a and query.diff_b):
+        return None
+    return f"omit_deleted={query.omit_deleted},changed_only={query.changed_only}"
 
 
 async def _check_s3_cache(
@@ -78,6 +86,10 @@ async def _check_s3_cache(
         return None
 
     try:
+        # Compare digests are keyed by resolved SHAs after clone; skip pre-clone cache lookup.
+        if query.diff_a and query.diff_b:
+            return None
+
         # Use git ls-remote to get commit SHA without cloning
         clone_config = query.extract_clone_config()
         logger.info("Resolving commit for S3 cache check", extra={"repo_url": query.url})
@@ -172,6 +184,7 @@ def _store_digest_content(
             subpath=query.subpath,
             include_patterns=query.include_patterns,
             ignore_patterns=query.ignore_patterns,
+            compare_options=_compare_cache_options(query),
         )
         s3_url = upload_to_s3(content=digest_content, s3_file_path=s3_file_path, ingest_id=query.id)
 
@@ -278,6 +291,10 @@ async def process_query(
         include_patterns=pattern if pattern_type == PatternType.INCLUDE else None,
     )
 
+    # For compare URLs, encode both refs into the cache identity before cloning.
+    if query.diff_a and query.diff_b:
+        query.commit = f"{query.diff_a}..{query.diff_b}"
+
     # Check if digest already exists on S3 before cloning
     s3_response = await _check_s3_cache(
         query=query,
@@ -293,6 +310,11 @@ async def process_query(
     clone_config = query.extract_clone_config()
     await clone_repo(clone_config, token=token)
 
+    if clone_config.diff_a and clone_config.diff_b:
+        query.diff_a = clone_config.diff_a
+        query.diff_b = clone_config.diff_b
+        query.commit = f"{clone_config.diff_a}..{clone_config.diff_b}"
+
     short_repo_url = f"{query.user_name}/{query.repo_name}"
 
     # The commit hash should always be available at this point
@@ -301,7 +323,10 @@ async def process_query(
         raise RuntimeError(msg)
 
     try:
-        summary, tree, content = ingest_query(query)
+        if query.diff_a and query.diff_b:
+            summary, tree, content = ingest_diff(query)
+        else:
+            summary, tree, content = ingest_query(query)
         digest_content = tree + "\n" + content
         _store_digest_content(query, clone_config, digest_content, summary, tree, content)
     except Exception as exc:

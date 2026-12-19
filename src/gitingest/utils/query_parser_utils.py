@@ -27,6 +27,9 @@ KNOWN_GIT_HOSTS: list[str] = [
     "gist.github.com",
 ]
 
+# Bitbucket compare URLs use ``/branches/compare/<range>``.
+_BITBUCKET_COMPARE_PREFIX_LEN = 2
+
 
 class PathKind(StrEnum):
     """Path kind enum."""
@@ -35,6 +38,64 @@ class PathKind(StrEnum):
     BLOB = "blob"
     ISSUES = "issues"
     PULL = "pull"
+    COMPARE = "compare"
+
+
+def parse_compare_range(value: str) -> tuple[str, str]:
+    """Parse a compare range like ``commitA..commitB`` or ``commitA...commitB``.
+
+    Parameters
+    ----------
+    value : str
+        The compare range string.
+
+    Returns
+    -------
+    tuple[str, str]
+        The base (A) and target (B) refs.
+
+    Raises
+    ------
+    ValueError
+        If the range is not a valid two-ref comparison.
+
+    """
+    for separator in ("...", ".."):
+        if separator in value:
+            left, right = value.split(separator, 1)
+            left, right = left.strip(), right.strip()
+            if left and right and separator not in left and separator not in right:
+                return left, right
+
+    msg = f"Invalid compare range '{value}'. Expected format: <commitA>..<commitB>"
+    raise ValueError(msg)
+
+
+def normalize_host_path_parts(path_parts: list[str]) -> list[str]:
+    """Normalize host-specific URL prefixes before ``PathKind`` parsing.
+
+    Handles:
+    - GitLab: ``/-/compare/...``, ``/-/tree/...`` (drop the ``-`` segment)
+    - Bitbucket: ``/branches/compare/a..b`` → ``compare/a..b``
+
+    Parameters
+    ----------
+    path_parts : list[str]
+        Path segments after ``/<user>/<repo>/``.
+
+    Returns
+    -------
+    list[str]
+        Normalized path segments.
+
+    """
+    parts = list(path_parts)
+    if parts and parts[0] == "-":
+        parts = parts[1:]
+    # Bitbucket: branches/compare/<range> → compare/<range>
+    if len(parts) >= _BITBUCKET_COMPARE_PREFIX_LEN and parts[0] == "branches" and parts[1] == "compare":
+        parts = ["compare", *parts[_BITBUCKET_COMPARE_PREFIX_LEN:]]
+    return parts
 
 
 async def _fallback_to_root(query: IngestionQuery, token: str | None, warn_msg: str | None = None) -> IngestionQuery:
