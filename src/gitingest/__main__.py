@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import asyncio
 import shlex
+from pathlib import Path
 from typing import TypedDict
+from urllib.parse import urlparse
 
 import click
 from typing_extensions import Unpack
@@ -15,6 +17,7 @@ from gitingest.entrypoint import ingest_async
 
 # Import logging configuration first to intercept all logging
 from gitingest.utils.logging_config import get_logger
+from gitingest.utils.query_parser_utils import KNOWN_GIT_HOSTS
 
 # Initialize logger for this module
 logger = get_logger(__name__)
@@ -41,11 +44,24 @@ class _CLIArgs(TypedDict):
 _DIFF_OPTION_FLAGS = frozenset({"-d", "--diff"})
 
 
+def _looks_like_source(token: str) -> bool:
+    """Return ``True`` if ``token`` looks like a CLI source path or repository URL."""
+    if token in {".", ".."}:
+        return True
+    if urlparse(token).scheme in {"http", "https", "git", "ssh"}:
+        return True
+    if token.startswith("git@") or any(host in token for host in KNOWN_GIT_HOSTS):
+        return True
+    return Path(token).is_dir()
+
+
 def _coalesce_diff_args(args: list[str]) -> list[str]:
     """Rewrite ``--diff A B`` / ``-d A B`` into repeated flags for Click ``multiple=True``.
 
     A single value that already contains ``..`` / ``...`` is left as one flag
-    so ``--diff a..b .`` keeps ``.`` as the source argument.
+    so ``--diff a..b .`` keeps ``.`` as the source argument. A trailing path or
+    URL after a single ref is also left as ``SOURCE``, so ``--diff HEAD /repo``
+    does not treat ``/repo`` as a second commit.
     """
     out: list[str] = []
     index = 0
@@ -57,9 +73,12 @@ def _coalesce_diff_args(args: list[str]) -> list[str]:
             out.append(first)
             index += 2
             if index < len(args) and not args[index].startswith("-") and ".." not in first:
-                out.append(flag)
-                out.append(args[index])
-                index += 1
+                second = args[index]
+                trailing_source = index + 1 == len(args) and _looks_like_source(second)
+                if not trailing_source:
+                    out.append(flag)
+                    out.append(second)
+                    index += 1
             continue
         out.append(args[index])
         index += 1

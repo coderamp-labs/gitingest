@@ -817,3 +817,16 @@ def test_coalesce_diff_args() -> None:
     assert _coalesce_diff_args([".", "--diff", "a", "--staged"]) == [".", "--diff", "a", "--staged"]
     assert _coalesce_diff_args(["--diff", "a..b", "."]) == ["--diff", "a..b", "."]
     assert _coalesce_diff_args(["-d", "a..b", "."]) == ["-d", "a..b", "."]
+
+
+def test_coalesce_diff_args_keeps_trailing_source(tmp_path: Path) -> None:
+    """A trailing path or URL after one ``--diff`` ref stays the source argument."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    source = str(repo)
+    url = "https://github.com/user/repo"
+
+    assert _coalesce_diff_args(["--diff", "HEAD", "."]) == ["--diff", "HEAD", "."]
+    assert _coalesce_diff_args(["--diff", "HEAD", source]) == ["--diff", "HEAD", source]
+    assert _coalesce_diff_args(["-d", "HEAD", url]) == ["-d", "HEAD", url]
+    assert _coalesce_diff_args(["--diff", "HEAD~1", "HEAD"]) == ["--diff", "HEAD~1", "--diff", "HEAD"]
