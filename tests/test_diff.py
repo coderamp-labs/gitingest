@@ -703,6 +703,51 @@ async def test_commit_compare_uses_diff_b_ignore_files(tmp_path: Path) -> None:
     assert "scratch" not in content
 
 
+def test_ingest_diff_formats_commit_and_index_symlinks(tmp_path: Path) -> None:
+    """Commit and index snapshots mark git symlinks the same way a normal ingest does."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    repo = git.Repo.init(repo_dir)
+    repo.git.config("user.email", "test@example.com")
+    repo.git.config("user.name", "Test User")
+
+    (repo_dir / "target.txt").write_text("hello\n", encoding="utf-8")
+    (repo_dir / "link.txt").symlink_to("target.txt")
+    repo.index.add(["target.txt", "link.txt"])
+    commit_a = repo.index.commit("add symlink").hexsha
+
+    (repo_dir / "other.txt").write_text("later\n", encoding="utf-8")
+    repo.index.add(["other.txt"])
+    commit_b = repo.index.commit("unrelated change").hexsha
+
+    query = IngestionQuery(
+        local_path=repo_dir,
+        slug="repo",
+        id=uuid.uuid4(),
+        diff_a=commit_a,
+        diff_b=commit_b,
+        diff_target=DiffTarget.COMMIT,
+    )
+    _, tree, content = ingest_diff(query)
+
+    assert "link.txt -> target.txt" in tree
+    assert "SYMLINK: link.txt -> target.txt" in content
+    assert "FILE: link.txt" not in content
+
+    index_query = IngestionQuery(
+        local_path=repo_dir,
+        slug="repo",
+        id=uuid.uuid4(),
+        diff_a=commit_b,
+        diff_target=DiffTarget.INDEX,
+    )
+    _, index_tree, index_content = ingest_diff(index_query)
+
+    assert "link.txt -> target.txt" in index_tree
+    assert "SYMLINK: link.txt -> target.txt" in index_content
+    assert "FILE: link.txt" not in index_content
+
+
 def test_ingest_diff_converts_notebooks(tmp_path: Path) -> None:
     """Compare mode emits converted notebook scripts, not raw notebook JSON."""
     repo_dir = tmp_path / "repo"

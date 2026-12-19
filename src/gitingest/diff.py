@@ -15,6 +15,7 @@ from gitingest.ingestion import _process_node
 from gitingest.output_formatter import _create_summary_prefix, _digest_preamble, _format_token_count
 from gitingest.schemas import DiffTarget, FileSystemNode, FileSystemNodeType, FileSystemStats
 from gitingest.schemas.filesystem import SEPARATOR
+from gitingest.utils.compat_func import readlink
 from gitingest.utils.exceptions import InvalidNotebookError
 from gitingest.utils.file_utils import _decodes, _get_preferred_encodings
 from gitingest.utils.ingestion_utils import _should_exclude, _should_include
@@ -32,6 +33,7 @@ _NAME_STATUS_PATH_COLS = 2
 _NAME_STATUS_RENAME_COLS = 3
 _NUMSTAT_MIN_COLS = 3
 _BLOB_SAMPLE_BYTES = 1024
+_SYMLINK_MODE = "120000"
 
 
 class DiffStatus(str, Enum):
@@ -205,13 +207,14 @@ def _build_snapshot_root(repo: git.Repo, query: IngestionQuery) -> FileSystemNod
         return _build_worktree_root(query)
 
     if query.diff_target == DiffTarget.COMMIT and query.diff_b:
-        tree_paths = _list_commit_paths(repo, query.diff_b, query.subpath)
+        tree_entries = _list_commit_entries(repo, query.diff_b, query.subpath)
     else:
-        tree_paths = _list_index_paths(repo, query.subpath)
+        tree_entries = _list_index_entries(repo, query.subpath)
 
     included_paths: list[str] = []
+    symlink_targets: dict[str, str] = {}
     total_size = 0
-    for rel_path in tree_paths:
+    for rel_path, is_symlink in tree_entries:
         if not _should_include_path(rel_path, query):
             continue
         size = _target_file_size(repo, query, rel_path)
@@ -228,8 +231,10 @@ def _build_snapshot_root(repo: git.Repo, query: IngestionQuery) -> FileSystemNod
             break
         included_paths.append(rel_path)
         total_size += size
+        if is_symlink:
+            symlink_targets[rel_path] = _read_symlink_target(repo, query, rel_path)
 
-    return _build_tree_from_paths(included_paths, query)
+    return _build_tree_from_paths(included_paths, query, symlink_targets=symlink_targets)
 
 
 def _append_deleted_nodes(
@@ -284,8 +289,8 @@ def _build_worktree_root(query: IngestionQuery) -> FileSystemNode:
 
 
 def _collect_file_paths(node: FileSystemNode) -> set[str]:
-    """Return all file path_str values under ``node``."""
-    if node.type == FileSystemNodeType.FILE:
+    """Return all file and symlink path_str values under ``node``."""
+    if node.type != FileSystemNodeType.DIRECTORY:
         return {str(node.path_str).replace("\\", "/")}
     paths: set[str] = set()
     for child in node.children:
@@ -384,9 +389,9 @@ def _format_changed_only(
     return summary, tree, content
 
 
-def _list_commit_paths(repo: git.Repo, ref: str, subpath: str) -> list[str]:
-    """Return repo-relative file paths at ``ref`` via ``git ls-tree``."""
-    args = ["-r", "--name-only", ref]
+def _list_commit_entries(repo: git.Repo, ref: str, subpath: str) -> list[tuple[str, bool]]:
+    """Return ``(path, is_symlink)`` pairs at ``ref`` via ``git ls-tree``."""
+    args = ["-r", ref]
     cleaned = subpath.strip("/")
     if cleaned and cleaned != ".":
         args.extend(["--", cleaned])
@@ -395,22 +400,45 @@ def _list_commit_paths(repo: git.Repo, ref: str, subpath: str) -> list[str]:
     except git.GitCommandError as exc:
         logger.warning("Failed to list tree", extra={"ref": ref, "error": str(exc)})
         return []
-    return [line.strip() for line in output.splitlines() if line.strip()]
+    entries: list[tuple[str, bool]] = []
+    for line in output.splitlines():
+        parsed = _parse_git_mode_path_line(line)
+        if parsed:
+            entries.append(parsed)
+    return entries
 
 
-def _list_index_paths(repo: git.Repo, subpath: str) -> list[str]:
-    """Return repo-relative file paths currently in the index."""
+def _list_index_entries(repo: git.Repo, subpath: str) -> list[tuple[str, bool]]:
+    """Return ``(path, is_symlink)`` pairs currently in the index."""
     try:
-        output = repo.git.ls_files()
+        output = repo.git.ls_files("-s")
     except git.GitCommandError as exc:
         logger.warning("Failed to list index", extra={"error": str(exc)})
         return []
-    paths = [line.strip() for line in output.splitlines() if line.strip()]
+    entries: list[tuple[str, bool]] = []
     cleaned = subpath.strip("/")
-    if cleaned and cleaned != ".":
-        prefix = f"{cleaned}/"
-        paths = [path for path in paths if path == cleaned or path.startswith(prefix)]
-    return paths
+    prefix = f"{cleaned}/" if cleaned and cleaned != "." else ""
+    for line in output.splitlines():
+        parsed = _parse_git_mode_path_line(line)
+        if not parsed:
+            continue
+        path, is_symlink = parsed
+        if prefix and path != cleaned and not path.startswith(prefix):
+            continue
+        entries.append((path, is_symlink))
+    return entries
+
+
+def _parse_git_mode_path_line(line: str) -> tuple[str, bool] | None:
+    """Parse a git listing line of the form ``mode ...<TAB>path``."""
+    if "\t" not in line:
+        return None
+    meta, path = line.split("\t", 1)
+    mode = meta.split(" ", 1)[0]
+    path = path.strip()
+    if not path:
+        return None
+    return path, mode == _SYMLINK_MODE
 
 
 def _strip_subpath_prefix(rel_path: str, subpath: str) -> str:
@@ -424,8 +452,14 @@ def _strip_subpath_prefix(rel_path: str, subpath: str) -> str:
     return rel_path
 
 
-def _build_tree_from_paths(paths: list[str], query: IngestionQuery) -> FileSystemNode:
+def _build_tree_from_paths(
+    paths: list[str],
+    query: IngestionQuery,
+    *,
+    symlink_targets: dict[str, str] | None = None,
+) -> FileSystemNode:
     """Build a ``FileSystemNode`` directory tree from repo-relative paths."""
+    targets = symlink_targets or {}
     subpath = query.subpath.strip("/")
     root_name = Path(subpath).name if subpath and subpath != "." else query.slug
     root_path_str = subpath if subpath and subpath != "." else ""
@@ -461,14 +495,16 @@ def _build_tree_from_paths(paths: list[str], query: IngestionQuery) -> FileSyste
             parent_key = child_key
 
         parent = dir_nodes[parent_key]
+        is_symlink = rel_path in targets
         parent.children.append(
             FileSystemNode(
                 name=parts[-1],
-                type=FileSystemNodeType.FILE,
+                type=FileSystemNodeType.SYMLINK if is_symlink else FileSystemNodeType.FILE,
                 path_str=rel_path,
                 path=query.local_path / rel_path,
                 file_count=1,
                 depth=len(parts),
+                link_target=targets.get(rel_path, ""),
             ),
         )
 
@@ -508,6 +544,10 @@ def _create_compare_tree(
         changed = changed_by_path.get(rel)
         if changed:
             display_name = f"{_status_label(changed.status)} {display_name}"
+        if node.type == FileSystemNodeType.SYMLINK:
+            target_name = _symlink_display_name(node)
+            if target_name:
+                display_name += f" -> {target_name}"
 
     tree_str = f"{prefix}{current_prefix}{display_name}\n"
 
@@ -554,7 +594,26 @@ def _gather_compare_contents(
             changed,
             binary_paths=binary_paths,
         )
+    if node.type == FileSystemNodeType.SYMLINK:
+        return _format_unchanged_symlink(node, rel)
     return _format_unchanged_target(repo, query, rel)
+
+
+def _symlink_display_name(node: FileSystemNode) -> str:
+    """Return the symlink target basename used in tree and content headers."""
+    if node.link_target:
+        return Path(node.link_target).name
+    try:
+        return readlink(node.path).name
+    except OSError:
+        return ""
+
+
+def _format_unchanged_symlink(node: FileSystemNode, rel_path: str) -> str:
+    """Format an unchanged symlink the same way a normal ingest does."""
+    target_name = _symlink_display_name(node)
+    header = f"SYMLINK: {rel_path}" + (f" -> {target_name}" if target_name else "")
+    return f"{SEPARATOR}\n{header}\n{SEPARATOR}\n\n"
 
 
 def _format_unchanged_target(repo: git.Repo, query: IngestionQuery, rel_path: str) -> str:
@@ -569,6 +628,14 @@ def _format_unchanged_target(repo: git.Repo, query: IngestionQuery, rel_path: st
             "",
         ],
     )
+
+
+def _read_symlink_target(repo: git.Repo, query: IngestionQuery, rel_path: str) -> str:
+    """Return the symlink target path stored in the compare-target blob."""
+    data = _read_target_bytes(repo, query, rel_path)
+    if not data:
+        return ""
+    return data.decode("utf-8", errors="surrogateescape")
 
 
 def _read_target_text(repo: git.Repo, query: IngestionQuery, rel_path: str) -> str:
