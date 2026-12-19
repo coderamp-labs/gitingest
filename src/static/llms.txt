@@ -210,7 +210,7 @@ gitingest https://github.com/user/repo --diff abc123 def456 --include-commits -o
 ```
 
 **Key Parameters for AI Agents**:
-- `-s` / `--max-size`: Maximum file size in bytes to process (default: no limit)
+- `-s` / `--max-size`: Maximum file size in bytes to process (default: 10485760, 10 MB)
 - `-i` / `--include-pattern`: Include files matching Unix shell-style wildcards
 - `-e` / `--exclude-pattern`: Exclude files matching Unix shell-style wildcards
 - `-b` / `--branch`: Specify branch to analyze (defaults to repository's default branch)
