@@ -667,6 +667,42 @@ def _notebook(source: str) -> str:
     )
 
 
+@pytest.mark.asyncio
+async def test_commit_compare_uses_diff_b_ignore_files(tmp_path: Path) -> None:
+    """Commit compares apply ignore files from ``diff_b``, not the working tree."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    repo = git.Repo.init(repo_dir)
+    repo.git.config("user.email", "test@example.com")
+    repo.git.config("user.name", "Test User")
+
+    (repo_dir / "keep.txt").write_text("keep\n", encoding="utf-8")
+    (repo_dir / "secret.txt").write_text("classified\n", encoding="utf-8")
+    repo.index.add(["keep.txt", "secret.txt"])
+    commit_a = repo.index.commit("initial").hexsha
+
+    (repo_dir / ".gitignore").write_text("secret.txt\n", encoding="utf-8")
+    (repo_dir / ".gitingestignore").write_text("notes.txt\n", encoding="utf-8")
+    (repo_dir / "notes.txt").write_text("scratch\n", encoding="utf-8")
+    repo.index.add([".gitignore", ".gitingestignore", "notes.txt"])
+    commit_b = repo.index.commit("add ignore files").hexsha
+
+    repo.git.checkout(commit_a)
+    (repo_dir / ".gitignore").write_text("", encoding="utf-8")
+
+    _, tree, content = await ingest_async(
+        str(repo_dir),
+        diff=(commit_a, commit_b),
+        output=None,
+    )
+
+    assert "keep.txt" in tree
+    assert "secret.txt" not in tree
+    assert "notes.txt" not in tree
+    assert "classified" not in content
+    assert "scratch" not in content
+
+
 def test_ingest_diff_converts_notebooks(tmp_path: Path) -> None:
     """Compare mode emits converted notebook scripts, not raw notebook JSON."""
     repo_dir = tmp_path / "repo"

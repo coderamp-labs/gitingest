@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, AsyncGenerator, Callable
 from urllib.parse import urlparse
 
+import git
+
 from gitingest.clone import clone_repo
 from gitingest.config import MAX_FILE_SIZE
 from gitingest.diff import _require_commit_range_for_include_commits, ingest_diff
@@ -20,7 +22,7 @@ from gitingest.query_parser import parse_local_dir_path, parse_remote_repo
 from gitingest.schemas import DiffTarget
 from gitingest.utils.auth import resolve_token
 from gitingest.utils.compat_func import removesuffix
-from gitingest.utils.ignore_patterns import load_ignore_patterns
+from gitingest.utils.ignore_patterns import load_ignore_patterns, parse_ignore_patterns
 from gitingest.utils.logging_config import get_logger
 from gitingest.utils.pattern_utils import process_patterns
 from gitingest.utils.query_parser_utils import KNOWN_GIT_HOSTS, parse_compare_range
@@ -414,14 +416,54 @@ def _override_branch_and_tag(query: IngestionQuery, branch: str | None, tag: str
 def _apply_gitignores(query: IngestionQuery) -> None:
     """Update ``query.ignore_patterns`` in-place.
 
+    Two-commit compares load ignore files from the target commit tree so the
+    snapshot matches ``diff_b``, even when the working tree or a sparse clone
+    has different ignore files on disk.
+
     Parameters
     ----------
     query : IngestionQuery
         The query to update.
 
     """
+    if query.diff_target == DiffTarget.COMMIT and query.diff_b and _apply_gitignores_from_commit(query):
+        return
+
     for fname in (".gitignore", ".gitingestignore"):
         query.ignore_patterns.update(load_ignore_patterns(query.local_path, filename=fname))
+
+
+def _apply_gitignores_from_commit(query: IngestionQuery) -> bool:
+    """Load ignore patterns from ``query.diff_b``. Return ``False`` if git listing fails."""
+    if not query.diff_b:
+        return False
+    try:
+        repo = git.Repo(str(query.local_path), search_parent_directories=True)
+        listed = repo.git.ls_tree("-r", "--name-only", query.diff_b)
+    except (git.InvalidGitRepositoryError, git.GitCommandError) as exc:
+        logger.warning(
+            "Failed to load ignore files from commit; falling back to the working tree",
+            extra={"ref": query.diff_b, "error": str(exc)},
+        )
+        return False
+
+    ignore_names = {".gitignore", ".gitingestignore"}
+    for rel_path in listed.splitlines():
+        path = rel_path.strip()
+        if not path or Path(path).name not in ignore_names:
+            continue
+        try:
+            text = repo.git.cat_file("-p", f"{query.diff_b}:{path}")
+        except git.GitCommandError as exc:
+            logger.warning(
+                "Failed to read ignore file from commit",
+                extra={"ref": query.diff_b, "path": path, "error": str(exc)},
+            )
+            continue
+        parent = Path(path).parent
+        base_dir = Path() if str(parent) in {".", ""} else parent
+        query.ignore_patterns.update(parse_ignore_patterns(text, base_dir=base_dir))
+    return True
 
 
 @asynccontextmanager

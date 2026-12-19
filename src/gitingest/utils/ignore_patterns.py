@@ -197,6 +197,45 @@ def load_ignore_patterns(root: Path, filename: str) -> set[str]:
     return patterns
 
 
+def parse_ignore_patterns(text: str, *, base_dir: Path) -> set[str]:
+    """Parse ignore-file text into patterns relative to the repository root.
+
+    Parameters
+    ----------
+    text : str
+        Contents of a ``.gitignore`` or ``.gitingestignore`` file.
+    base_dir : Path
+        Directory of the ignore file, relative to the repository root.
+        Use ``Path()`` when the file sits at the repository root.
+
+    Returns
+    -------
+    set[str]
+        Ignore patterns extracted from ``text``.
+
+    """
+    patterns: set[str] = set()
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):  # comments / blank lines
+            continue
+
+        # Handle negation ("!foobar")
+        negated = line.startswith("!")
+        if negated:
+            line = line[1:]
+
+        # Handle leading slash ("/foobar")
+        if line.startswith("/"):
+            line = line.lstrip("/")
+
+        pattern_body = (base_dir / line).as_posix()
+        patterns.add(f"!{pattern_body}" if negated else pattern_body)
+
+    return patterns
+
+
 def _parse_ignore_file(ignore_file: Path, root: Path) -> set[str]:
     """Parse an ignore file and return a set of ignore patterns.
 
@@ -213,28 +252,9 @@ def _parse_ignore_file(ignore_file: Path, root: Path) -> set[str]:
         A set of ignore patterns.
 
     """
-    patterns: set[str] = set()
-
     # Path of the ignore file relative to the repository root
     rel_dir = ignore_file.parent.relative_to(root)
     base_dir = Path() if rel_dir == Path() else rel_dir
 
     with ignore_file.open(encoding="utf-8") as fh:
-        for raw in fh:
-            line = raw.strip()
-            if not line or line.startswith("#"):  # comments / blank lines
-                continue
-
-            # Handle negation ("!foobar")
-            negated = line.startswith("!")
-            if negated:
-                line = line[1:]
-
-            # Handle leading slash ("/foobar")
-            if line.startswith("/"):
-                line = line.lstrip("/")
-
-            pattern_body = (base_dir / line).as_posix()
-            patterns.add(f"!{pattern_body}" if negated else pattern_body)
-
-    return patterns
+        return parse_ignore_patterns(fh.read(), base_dir=base_dir)
