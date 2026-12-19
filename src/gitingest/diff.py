@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path, PurePosixPath
@@ -14,9 +15,11 @@ from gitingest.ingestion import _process_node
 from gitingest.output_formatter import _create_summary_prefix, _digest_preamble, _format_token_count
 from gitingest.schemas import DiffTarget, FileSystemNode, FileSystemNodeType, FileSystemStats
 from gitingest.schemas.filesystem import SEPARATOR
+from gitingest.utils.exceptions import InvalidNotebookError
 from gitingest.utils.file_utils import _decodes, _get_preferred_encodings
 from gitingest.utils.ingestion_utils import _should_exclude, _should_include
 from gitingest.utils.logging_config import get_logger
+from gitingest.utils.notebook import process_notebook_text
 
 if TYPE_CHECKING:
     from gitingest.schemas import IngestionQuery
@@ -586,9 +589,12 @@ def _read_target_text(repo: git.Repo, query: IngestionQuery, rel_path: str) -> s
     if encoding is None:
         return "Error: Unable to decode file with available encodings"
     try:
-        return data.decode(encoding)
+        text = data.decode(encoding)
     except UnicodeDecodeError as exc:
         return f"Error reading file with {encoding!r}: {exc}"
+    if rel_path.endswith(".ipynb"):
+        return _convert_notebook_text(text, rel_path)
+    return text
 
 
 def _read_target_bytes(repo: git.Repo, query: IngestionQuery, rel_path: str) -> bytes | None:
@@ -818,6 +824,9 @@ def _format_changed_file(
             ],
         )
 
+    if _is_notebook_change(item):
+        return _format_notebook_change(repo, query, item)
+
     try:
         path_args = [item.path]
         if item.old_path:
@@ -862,6 +871,90 @@ def _format_changed_file(
             "",
         ],
     )
+
+
+def _is_notebook_change(item: ChangedFile) -> bool:
+    """Return ``True`` if either side of the change is a Jupyter notebook."""
+    return item.path.endswith(".ipynb") or bool(item.old_path and item.old_path.endswith(".ipynb"))
+
+
+def _convert_notebook_text(text: str, rel_path: str) -> str:
+    """Convert notebook JSON to the same Python script a normal ingest would emit."""
+    try:
+        return process_notebook_text(text, source=rel_path)
+    except (InvalidNotebookError, ValueError, KeyError, TypeError) as exc:
+        return f"Error processing notebook: {exc}"
+
+
+def _format_notebook_change(repo: git.Repo, query: IngestionQuery, item: ChangedFile) -> str:
+    """Diff a notebook after converting each side to the cleaned Python script."""
+    label = _status_label(item.status)
+    header_path = item.path if not item.old_path else f"{item.old_path} → {item.path}"
+    old_path = item.old_path or item.path
+
+    old_script = ""
+    if item.status != DiffStatus.ADDED:
+        old_script = _read_base_notebook(repo, query, old_path)
+    new_script = ""
+    if item.status != DiffStatus.DELETED:
+        new_script = _read_target_text(repo, query, item.path)
+
+    if old_script.startswith("Error processing notebook:") or new_script.startswith("Error processing notebook:"):
+        body = new_script or old_script
+        return "\n".join([SEPARATOR, f"{label} FILE: {header_path}", SEPARATOR, body, ""])
+
+    diff_text = "".join(
+        difflib.unified_diff(
+            old_script.splitlines(keepends=True),
+            new_script.splitlines(keepends=True),
+            fromfile=f"a/{old_path}",
+            tofile=f"b/{item.path}",
+            n=int(_FULL_CONTEXT_UNIFIED),
+        ),
+    )
+    if (
+        item.old_path
+        and item.status in {DiffStatus.RENAMED, DiffStatus.COPIED}
+        and not _diff_has_content_hunks(diff_text)
+    ):
+        return _format_rename_unchanged_body(repo, query, item)
+    if not diff_text.strip():
+        return "\n".join(
+            [
+                SEPARATOR,
+                f"{label} FILE: {header_path}",
+                SEPARATOR,
+                "Notebook JSON changed; converted script is unchanged.",
+                "",
+                new_script or old_script,
+                "",
+            ],
+        )
+    return "\n".join(
+        [
+            SEPARATOR,
+            f"{label} FILE: {header_path}",
+            SEPARATOR,
+            diff_text.rstrip(),
+            "",
+        ],
+    )
+
+
+def _read_base_notebook(repo: git.Repo, query: IngestionQuery, rel_path: str) -> str:
+    """Return the converted notebook script from the compare base commit."""
+    if not query.diff_a:
+        return "Error reading file"
+    data = _read_blob_bytes(repo, query.diff_a, rel_path)
+    if data is None:
+        return "Error reading file"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return f"Error reading file with 'utf-8': {exc}"
+    if rel_path.endswith(".ipynb"):
+        return _convert_notebook_text(text, rel_path)
+    return text
 
 
 def _diff_has_content_hunks(diff_text: str) -> bool:

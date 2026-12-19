@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from typing import TYPE_CHECKING
 
@@ -652,6 +653,56 @@ async def test_ingest_async_include_commits_requires_two_commits(tmp_path: Path)
     repo_dir.mkdir()
     with pytest.raises(ValueError, match="include-commits"):
         await ingest_async(str(repo_dir), include_commits=True, output=None)
+
+
+def _notebook(source: str) -> str:
+    """Return minimal notebook JSON with one code cell."""
+    return json.dumps(
+        {
+            "cells": [{"cell_type": "code", "metadata": {}, "source": [source], "outputs": []}],
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": 5,
+        },
+    )
+
+
+def test_ingest_diff_converts_notebooks(tmp_path: Path) -> None:
+    """Compare mode emits converted notebook scripts, not raw notebook JSON."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    repo = git.Repo.init(repo_dir)
+    repo.git.config("user.email", "test@example.com")
+    repo.git.config("user.name", "Test User")
+
+    (repo_dir / "analysis.ipynb").write_text(_notebook("value = 1\n"), encoding="utf-8")
+    (repo_dir / "stable.ipynb").write_text(_notebook("kept = True\n"), encoding="utf-8")
+    repo.index.add(["analysis.ipynb", "stable.ipynb"])
+    commit_a = repo.index.commit("notebooks").hexsha
+
+    (repo_dir / "analysis.ipynb").write_text(_notebook("value = 2\n"), encoding="utf-8")
+    repo.index.add(["analysis.ipynb"])
+    commit_b = repo.index.commit("edit notebook").hexsha
+
+    query = IngestionQuery(
+        local_path=repo_dir,
+        slug="repo",
+        id=uuid.uuid4(),
+        diff_a=commit_a,
+        diff_b=commit_b,
+        diff_target=DiffTarget.COMMIT,
+    )
+
+    _, _, content = ingest_diff(query)
+
+    assert "FILE: stable.ipynb" in content
+    assert "# Jupyter notebook converted to Python script." in content
+    assert "kept = True" in content
+    assert "[MODIFIED] FILE: analysis.ipynb" in content
+    assert "-value = 1" in content
+    assert "+value = 2" in content
+    assert '"cell_type"' not in content
+    assert '"nbformat"' not in content
 
 
 def test_configure_compare_rejects_worktree_for_remote_url(tmp_path: Path) -> None:

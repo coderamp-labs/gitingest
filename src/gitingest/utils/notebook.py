@@ -38,10 +38,40 @@ def process_notebook(file: Path, *, include_output: bool = True) -> str:
 
     """
     try:
-        with file.open(encoding="utf-8") as f:
-            notebook: dict[str, Any] = json.load(f)
+        text = file.read_text(encoding="utf-8")
+    except OSError as exc:
+        msg = f"Could not read notebook: {file}"
+        raise InvalidNotebookError(msg) from exc
+    return process_notebook_text(text, source=str(file), include_output=include_output)
+
+
+def process_notebook_text(text: str, *, source: str = "<notebook>", include_output: bool = True) -> str:
+    """Convert Jupyter notebook JSON to an executable Python script.
+
+    Parameters
+    ----------
+    text : str
+        Notebook JSON.
+    source : str
+        Label used in error messages (default: ``"<notebook>"``).
+    include_output : bool
+        Whether to include cell outputs in the generated script (default: ``True``).
+
+    Returns
+    -------
+    str
+        The executable Python script as a string.
+
+    Raises
+    ------
+    InvalidNotebookError
+        If the notebook JSON is invalid or cannot be processed.
+
+    """
+    try:
+        notebook: dict[str, Any] = json.loads(text)
     except json.JSONDecodeError as exc:
-        msg = f"Invalid JSON in notebook: {file}"
+        msg = f"Invalid JSON in notebook: {source}"
         raise InvalidNotebookError(msg) from exc
 
     # Check if the notebook contains worksheets
