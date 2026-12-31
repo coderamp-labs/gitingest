@@ -52,7 +52,12 @@ def ingest_query(query: IngestionQuery) -> tuple[str, str, str]:
     )
 
     subpath = Path(query.subpath.strip("/")).as_posix()
-    path = query.local_path / subpath
+    base_path = query.local_path.resolve()
+    path = (base_path / subpath).resolve()
+    if not path.is_relative_to(base_path):
+        logger.error("Path escapes repository root", extra={"path": str(path), "slug": query.slug})
+        msg = f"{query.subpath} escapes repository root"
+        raise ValueError(msg)
 
     if not path.exists():
         logger.error("Path not found", extra={"path": str(path), "slug": query.slug})
@@ -68,7 +73,7 @@ def ingest_query(query: IngestionQuery) -> tuple[str, str, str]:
             msg = f"Path {path} is not a file"
             raise ValueError(msg)
 
-        relative_path = path.relative_to(query.local_path)
+        relative_path = path.relative_to(base_path)
 
         file_node = FileSystemNode(
             name=path.name,
